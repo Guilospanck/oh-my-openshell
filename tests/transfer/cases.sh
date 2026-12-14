@@ -62,7 +62,7 @@ do_import() {
   local st="$h/.osh-transfer-in-t$n.tar"
   cp "$ARCH" "$st"
   chown "$u:$u" "$st"
-  OUT=$(run_as "$u" "$h" "$h" timeout -k 5 120 sh -c "$IMPORT" sh "$st" "$m" "$LOCK" 120 2>&1) || true
+  OUT=$(run_as "$u" "$h" "$h" env ${IENV:-} timeout -k 5 120 sh -c "$IMPORT" sh "$st" "$m" "$LOCK" 120 2>&1) || true
   rm -f "$st"
 }
 
@@ -149,28 +149,75 @@ home_of a /h/old
 fill a /h/old
 LOCK=/tmp/lock-run
 rm -rf "$LOCK"
-# exec, so $! is the sleep itself, owned by the user (kill -0 from the user sees it alive).
-(exec setpriv --reuid=a --regid=a --init-groups sleep 60) &
-sp=$!
-pid=$sp
-run_as a /h/old /h/old sh -c 'mkdir "$1" && echo "$2 $(($(date +%s) + 600))" >"$1/owner"' sh "$LOCK" "$pid"
+# A run that takes the lock and leaves a child working, like a tar under its sh.
+HOLD="$(cat /osh/common.sh)
+lk=\$1
+secs=100
+lock || exit 3
+sleep 60 &
+wait"
+(exec setpriv --reuid=a --regid=a --init-groups env HOME=/h/old timeout -k 5 100 sh -c "$HOLD" sh "$LOCK") &
+tp=$!
+for _ in $(seq 50); do [ -L "$LOCK" ] && break; sleep 0.1; done
+shp=$(cat "/proc/$tp/task/$tp/children" 2>/dev/null | tr -d ' ')
+slp=
+for _ in $(seq 50); do
+  slp=$(cat "/proc/$shp/task/$shp/children" 2>/dev/null | tr -d ' ')
+  [ -n "$slp" ] && break
+  sleep 0.1
+done
+[ -L "$LOCK" ] && [ -n "$slp" ] && pass "the holder took the lock" || fail "the holder took the lock" "$(ls -la /tmp)"
 do_export a /h/old /h/old/work
 expect "a live holder refuses the export" "osh-fail busy"
+# The gateway kills timeout and sh; the child goes on in their process group.
+kill -9 "$tp" "$shp" 2>/dev/null || true
+wait "$tp" 2>/dev/null || true
+sleep 0.2
+kill -0 "$slp" 2>/dev/null && pass "the orphan still runs" || fail "the orphan still runs"
+do_export a /h/old /h/old/work
+expect "an orphan of the holder's group refuses the export" "osh-fail busy"
 home_of a /h/new
 ARCH=/out/busy.tar
 tar -C /h/old -cf "$ARCH" .
 do_import a /h/new
 expect "and the import" "osh-fail busy"
 [ ! -e /h/new/top ] && pass "nothing was unpacked" || fail "nothing was unpacked"
-run_as a /h/old /h/old sh -c 'echo "$2 $(($(date +%s) - 1))" >"$1/owner"' sh "$LOCK" "$pid"
+kill -9 "$slp" 2>/dev/null || true
+sleep 0.2
 do_export a /h/old /h/old/work
-expect "a holder past its deadline is taken over" "osh-export "
-kill "$sp" 2>/dev/null || true
-wait "$sp" 2>/dev/null || true
-run_as a /h/old /h/old sh -c 'mkdir -p "$1" && echo "999999 $(($(date +%s) + 600))" >"$1/owner"' sh "$LOCK"
+expect "once the group is gone the lock is taken over" "osh-export "
+[ ! -e "$LOCK" ] && [ ! -L "$LOCK" ] && pass "the lock is released at the end" || fail "the lock is released at the end" "$(ls -la "$LOCK" 2>&1)"
+# A group id that a new process reuses is not the holder: its start time differs.
+(exec setpriv --reuid=a --regid=a --init-groups setsid sleep 60) &
+rp=$!
+sleep 0.2
+run_as a /h/old /h/old ln -s "$rp 1" "$LOCK"
 do_export a /h/old /h/old/work
-expect "a dead holder is taken over" "osh-export "
-[ ! -e "$LOCK" ] && pass "the lock is released at the end" || fail "the lock is released at the end" "$(cat "$LOCK/owner" 2>&1)"
+expect "a reused group id is taken over" "osh-export "
+kill -9 "$rp" 2>/dev/null || true
+wait "$rp" 2>/dev/null || true
+run_as a /h/old /h/old ln -s "999999 -" "$LOCK"
+do_export a /h/old /h/old/work
+expect "a dead group is taken over" "osh-export "
+# An unwritable lock place is a lock failure, not a run to wait for.
+mkdir -p /h/rolock && chmod 755 /h/rolock
+LOCK=/h/rolock/lk
+do_export a /h/old /h/old/work
+expect "a lock that cannot be made says lock" "osh-fail lock"
+
+echo "== a compare that exits 1 and says nothing fails"
+LOCK=/tmp/lock-quiet
+mkdir -p /osh-fake
+printf '#!/bin/sh\ncase " $* " in *" -df "*) exit 1 ;; esac\nexec /usr/bin/tar "$@"\n' >/osh-fake/tar
+chmod 755 /osh-fake/tar
+home_of a /h/old
+fill a /h/old
+do_export a /h/old /h/old/work
+home_of a /h/new
+IENV="PATH=/osh-fake:/usr/sbin:/usr/bin:/sbin:/bin"
+do_import a /h/new
+IENV=
+expect "a silent exit 1 of the compare fails the import" "osh-fail compare 1"
 
 LOCK=/tmp/lock-env
 echo "== M1: the profile's TAR_OPTIONS cannot weaken the pack"

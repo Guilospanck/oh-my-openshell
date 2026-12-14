@@ -201,9 +201,9 @@ fn no_result(code: i32, err: &str) -> String {
     }
 }
 
-/// A run that osh lost track of (its process was killed) still works in the sandbox; its
-/// `timeout` ends it within `exec_secs`.
-const BUSY: &str = "an earlier transfer is still running in the sandbox; wait for it to end (at most exec_secs) and try again";
+/// A run that osh lost track of (its process was killed) still works in the sandbox: some process
+/// of its group is alive.
+const BUSY: &str = "an earlier transfer is still running in the sandbox; wait for it to end and try again (if no transfer runs there, remove /tmp/osh-transfer.lock in the sandbox)";
 
 fn export_failure(reason: &str) -> String {
     let mut w = reason.split(' ');
@@ -615,7 +615,7 @@ done
 if [ -n "$d" ]; then
   "$real" "$@" >/dev/null || exit 2
   r=${OSH_FAKE_TAR_COMPARE:-0}
-  if [ "$r" != 0 ]; then printf '%s\n' "${OSH_FAKE_TAR_COMPARE_OUT:-./top.txt: Contents differ}"; fi
+  if [ "$r" != 0 ]; then printf '%s\n' "${OSH_FAKE_TAR_COMPARE_OUT-./top.txt: Contents differ}"; fi
   exit "$r"
 fi
 "$real" "$@" || exit $?
@@ -1110,17 +1110,17 @@ exec shasum -a 256 "$@"
         let archive = v["archive"].as_str().unwrap();
         let m = v["manifest"].as_str().unwrap();
         let lk = s.root.join("sandbox-lock");
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        // This test's own process stands in for the live run.
-        fs::create_dir_all(&lk).unwrap();
-        fs::write(
-            lk.join("owner"),
-            format!("{} {}\n", std::process::id(), now + 600),
-        )
-        .unwrap();
+        // This test's own process group stands in for the live run (its start time unknown: `-`).
+        let ps = std::process::Command::new("ps")
+            .args(["-o", "pgid=", "-p", &std::process::id().to_string()])
+            .output()
+            .unwrap();
+        let pgid = String::from_utf8_lossy(&ps.stdout).trim().to_string();
+        let hold = |owner: &str| {
+            let _ = fs::remove_file(&lk);
+            std::os::unix::fs::symlink(owner, &lk).unwrap();
+        };
+        hold(&format!("{pgid} -"));
         let e = export(&s.f.ctx(), "sb1", DEFAULT_EXEC_SECS).unwrap_err();
         assert!(e.contains("still running in the sandbox"), "{e}");
         assert_eq!(archives(&s).len(), 1, "only the first export's archive");
@@ -1128,14 +1128,30 @@ exec shasum -a 256 "$@"
         assert!(e.contains("still running in the sandbox"), "{e}");
         assert!(!home2.join("notes").exists(), "nothing was unpacked");
         assert!(stages(&home2).is_empty(), "{:?}", stages(&home2));
-        // Past its deadline, the holder is taken over, and the lock goes at the end.
-        fs::write(
-            lk.join("owner"),
-            format!("{} {}\n", std::process::id(), now - 1),
-        )
-        .unwrap();
+        // The same group id with another start time is a reused id: taken over, and the lock
+        // goes at the end.
+        hold(&format!("{pgid} 1"));
         import(&s.f.ctx(), "sb1", archive, m, DEFAULT_EXEC_SECS, false).unwrap();
-        assert!(!lk.exists());
+        assert!(fs::symlink_metadata(&lk).is_err());
+        // A group that is gone is taken over too.
+        hold("999999 -");
+        import(&s.f.ctx(), "sb1", archive, m, DEFAULT_EXEC_SECS, false).unwrap();
+        // A lock that cannot be made is a lock failure, not a run to wait for.
+        std::env::set_var("OSH_TRANSFER_SANDBOX_LOCK", s.root.join("no-such-dir/lock"));
+        let e = import(&s.f.ctx(), "sb1", archive, m, DEFAULT_EXEC_SECS, false).unwrap_err();
+        assert!(e.contains("lock in the sandbox could not be taken"), "{e}");
+    }
+
+    #[test]
+    fn a_compare_that_fails_without_a_word_fails_the_import() {
+        let s = sandbox("tr-quiet");
+        let (v, _) = exported(&s);
+        std::env::set_var("OSH_FAKE_TAR_COMPARE", "1");
+        std::env::set_var("OSH_FAKE_TAR_COMPARE_OUT", "");
+        let archive = v["archive"].as_str().unwrap();
+        let m = v["manifest"].as_str().unwrap();
+        let e = import(&s.f.ctx(), "sb1", archive, m, DEFAULT_EXEC_SECS, false).unwrap_err();
+        assert!(e.contains("manifest differs"), "{e}");
     }
 
     #[test]
