@@ -1379,15 +1379,17 @@ pub fn update_credentials(name: &str, values: &[(String, String)]) -> Result<Str
 }
 
 /// `text` with every credential value in `values` (as given and trimmed) replaced by
-/// `[redacted]`.
+/// `[redacted]`. Longest first, so a value that contains another is removed whole.
 pub fn redact(text: &str, values: &[(String, String)]) -> String {
+    let mut needles: Vec<&str> = values
+        .iter()
+        .flat_map(|(_, v)| [v.as_str(), v.trim()])
+        .filter(|v| !v.is_empty())
+        .collect();
+    needles.sort_by_key(|n| std::cmp::Reverse(n.len()));
     let mut out = text.to_string();
-    for (_, v) in values {
-        for v in [v.as_str(), v.trim()] {
-            if !v.is_empty() {
-                out = out.replace(v, "[redacted]");
-            }
-        }
+    for n in needles {
+        out = out.replace(n, "[redacted]");
     }
     out
 }
@@ -2667,6 +2669,12 @@ mod tests {
             "a b",
             "an empty value removes nothing"
         );
+        // A value inside another is removed whatever the order they are given in.
+        let nested = vec![
+            ("A".to_string(), "abc".to_string()),
+            ("B".to_string(), "xabcy".to_string()),
+        ];
+        assert_eq!(redact("got xabcy", &nested), "got [redacted]");
     }
 
     #[test]

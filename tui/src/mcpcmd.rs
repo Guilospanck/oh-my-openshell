@@ -803,9 +803,9 @@ mod tests {
     fn a_value_is_never_a_command_line_argument() {
         // `set NAME VALUE` would put the token in argv and in history: refused.
         assert!(mode(&a(&["secret", "set", "T", "github_pat_x"])).is_err());
-        // The same for a provider's credential.
-        let e = mode(&a(&["provider", "update", "claude-code", "sk-ant-oat01-x"])).unwrap_err();
-        assert!(!e.contains("sk-ant-oat01-x"), "{e}");
+        // The same for a provider's credential: one word too many is refused (the usage text is
+        // static; tests/provider_update.rs proves the text never echoes it).
+        assert!(mode(&a(&["provider", "update", "claude-code", "a-value"])).is_err());
     }
 
     #[test]

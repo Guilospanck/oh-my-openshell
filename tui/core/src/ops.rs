@@ -429,7 +429,18 @@ pub fn provider_update_keys(ctx: &Ctx, id: &str) -> Result<Vec<String>, String> 
 /// name). The values reach `openshell` through its environment, never its arguments, and are
 /// removed from any error.
 pub fn provider_update(ctx: &Ctx, id: &str, values: &[(String, String)]) -> Result<String, String> {
-    provider_update_keys(ctx, id)?;
+    let mut want = provider_update_keys(ctx, id)?;
+    let mut got: Vec<&str> = values.iter().map(|(k, _)| k.as_str()).collect();
+    want.sort();
+    got.sort();
+    if want != got {
+        // Names only, never a value.
+        return Err(format!(
+            "{id} takes the credentials {}, not {}",
+            want.join(", "),
+            got.join(", ")
+        ));
+    }
     cli::update_credentials(id, values)
 }
 
@@ -2683,6 +2694,16 @@ pub(crate) mod tests {
             !calls.contains(value),
             "the value is never an argument: {calls}"
         );
+        // Keys that are not the profile's are refused before anything runs.
+        let before = f.calls().matches("provider update").count();
+        let other = vec![("OTHER_TOKEN".to_string(), value.to_string())];
+        let e = provider_update(&f.ctx(), "github", &other).unwrap_err();
+        assert!(e.contains("GITHUB_TOKEN") && !e.contains(value), "{e}");
+        assert_eq!(
+            f.calls().matches("provider update").count(),
+            before,
+            "nothing was updated"
+        );
         // The existing-provider refusal of `provider add` now names the update command.
         let e = provider_keys(&f.ctx(), "github").unwrap_err();
         assert!(e.contains("osh mcp provider update github"), "{e}");
@@ -2701,7 +2722,7 @@ pub(crate) mod tests {
         let value = "sk-ant-oat01-SECRETVALUE";
         let values = vec![("GITHUB_TOKEN".to_string(), value.to_string())];
         let e = provider_update(&f.ctx(), "github", &values).unwrap_err();
-        assert!(e.contains("fake failure: bad value"), "{e}");
+        assert!(e.contains("bad value [redacted]"), "{e}");
         assert!(!e.contains(value), "{e}");
         assert!(!e.contains("SECRETVALUE"), "{e}");
     }
