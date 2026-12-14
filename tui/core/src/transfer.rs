@@ -1,5 +1,5 @@
-//! `sandbox_export` and `sandbox_import`: move a sandbox's home through an archive on this
-//! machine, strictly. The dashboard's `T` (`cli::transfer_state`) is lenient on purpose; these
+//! `sandbox_export`, `sandbox_import` and `transfer_remove`: move a sandbox's home through an
+//! archive on this machine, strictly, and remove the archive afterwards. The dashboard's `T` (`cli::transfer_state`) is lenient on purpose; these
 //! are for a caller (millhouse) that deletes the sandbox once the export answers, so an answer
 //! of success must be proven: every file of the home is in the archive with the same content,
 //! the copy on this machine is byte for byte the one packed, and after an import every file of
@@ -508,6 +508,64 @@ pub fn import(
         ));
     }
     Ok(v)
+}
+
+/// Remove the archive `archive` (a file name, `NAME-...tar`, directly in `<data>/transfers/`) of
+/// sandbox `name` when its SHA-256 is `manifest`, on this machine only: no sandbox and no gateway
+/// is touched. Takes the sandbox's transfer lock, so it never removes an archive an export or
+/// import is using, and syncs the folder after the unlink. An archive already gone answers
+/// success with `removed: false`, so a caller may repeat it; one with another SHA-256 is kept.
+pub fn remove(ctx: &Ctx, name: &str, archive: &str, manifest: &str) -> Result<Value, String> {
+    ops::check_name(name)?;
+    if !is_sha256(manifest) {
+        return Err(
+            "`manifest` must be the 64 lowercase hex characters sandbox_export gave".into(),
+        );
+    }
+    let plain = !archive.is_empty()
+        && !archive.contains('/')
+        && !archive.starts_with('.')
+        && archive.starts_with(&format!("{name}-"))
+        && archive.ends_with(".tar");
+    if !plain {
+        return Err(format!(
+            "`archive` must be the file name of an archive sandbox_export gave for {name} \
+             (`{name}-...tar`, no folder)"
+        ));
+    }
+    let transfers = transfers_dir(&ctx.dir)?;
+    let _held = lock(&transfers, name)?;
+    let file = transfers.join(archive);
+    let at = |e: std::io::Error| format!("{}: {e}", file.display());
+    match fs::symlink_metadata(&file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(json!({
+                "name": name,
+                "archive": archive,
+                "removed": false,
+                "note": "the archive is already gone",
+            }))
+        }
+        Err(e) => return Err(at(e)),
+        Ok(m) if !m.is_file() => {
+            return Err(format!(
+                "`archive` {archive} is not a regular file in {}; nothing was removed",
+                transfers.display()
+            ))
+        }
+        Ok(_) => {}
+    }
+    if sha256_file(&file)? != manifest {
+        return Err(format!(
+            "manifest differs: {} is not the archive exported; it is kept",
+            file.display()
+        ));
+    }
+    fs::remove_file(&file).map_err(at)?;
+    File::open(&transfers)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| format!("{}: {e}", transfers.display()))?;
+    Ok(json!({"name": name, "archive": archive, "removed": true}))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1202,6 +1260,103 @@ exec shasum -a 256 "$@"
         assert!(
             keep(&from, &t.join("x.tar"), &t).is_err(),
             "a missing file is an error"
+        );
+    }
+
+    /// The file name of an archive path.
+    fn base(p: &str) -> String {
+        Path::new(p)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    #[test]
+    fn remove_takes_away_a_matching_archive_on_this_machine_only_and_is_repeatable() {
+        let s = sandbox("tr-remove");
+        let v = export(&s.f.ctx(), "sb1", DEFAULT_EXEC_SECS).unwrap();
+        let archive = v["archive"].as_str().unwrap().to_string();
+        let m = v["manifest"].as_str().unwrap().to_string();
+        fs::write(&s.f.log, "").unwrap();
+        let r = remove(&s.f.ctx(), "sb1", &base(&archive), &m).unwrap();
+        assert_eq!(r["name"], "sb1");
+        assert_eq!(r["archive"], base(&archive));
+        assert_eq!(r["removed"], true);
+        assert!(!Path::new(&archive).exists());
+        // Already gone: the same answer of success, with removed false.
+        let r = remove(&s.f.ctx(), "sb1", &base(&archive), &m).unwrap();
+        assert_eq!(r["removed"], false);
+        assert!(r["note"].as_str().unwrap().contains("already gone"), "{r}");
+        assert_eq!(s.f.calls(), "", "nothing reached openshell");
+    }
+
+    #[test]
+    fn remove_keeps_an_archive_whose_sha256_differs() {
+        let s = sandbox("tr-remove-diff");
+        let v = export(&s.f.ctx(), "sb1", DEFAULT_EXEC_SECS).unwrap();
+        let archive = v["archive"].as_str().unwrap();
+        let e = remove(&s.f.ctx(), "sb1", &base(archive), &"0".repeat(64)).unwrap_err();
+        assert!(e.contains("manifest differs"), "{e}");
+        assert!(Path::new(archive).exists(), "the archive is kept");
+        for bad in ["", "abc", &"A".repeat(64)] {
+            let e = remove(&s.f.ctx(), "sb1", &base(archive), bad).unwrap_err();
+            assert!(e.contains("manifest"), "{bad}: {e}");
+        }
+        assert!(Path::new(archive).exists());
+    }
+
+    #[test]
+    fn remove_refuses_names_with_path_parts_and_files_of_other_sandboxes() {
+        let s = sandbox("tr-remove-names");
+        let v = export(&s.f.ctx(), "sb1", DEFAULT_EXEC_SECS).unwrap();
+        let good = PathBuf::from(v["archive"].as_str().unwrap());
+        let m = v["manifest"].as_str().unwrap().to_string();
+        let transfers = transfers_dir(&s.f.dir).unwrap();
+        let outside = s.root.join("sb1-out.tar");
+        fs::copy(&good, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, transfers.join("sb1-link.tar")).unwrap();
+        fs::copy(&good, transfers.join("sb2-x.tar")).unwrap();
+        fs::create_dir_all(transfers.join("sb1-dir.tar")).unwrap();
+        for bad in [
+            good.to_string_lossy().into_owned(),
+            format!("../{}", base(&good.to_string_lossy())),
+            format!("./{}", base(&good.to_string_lossy())),
+            "sub/sb1-x.tar".into(),
+            ".locks".into(),
+            ".part-sb1-1".into(),
+            ".".into(),
+            "..".into(),
+            String::new(),
+            "sb2-x.tar".into(),
+            "sb1-link.tar".into(),
+            "sb1-dir.tar".into(),
+            "sb1-x.zip".into(),
+        ] {
+            let e = remove(&s.f.ctx(), "sb1", &bad, &m).unwrap_err();
+            assert!(e.contains("archive"), "{bad}: {e}");
+        }
+        assert!(good.exists() && outside.exists());
+        assert!(transfers.join("sb2-x.tar").exists());
+        assert!(transfers.join("sb1-dir.tar").is_dir());
+        assert!(remove(&s.f.ctx(), "Bad Name", "Bad Name-1.tar", &m).is_err());
+    }
+
+    #[test]
+    fn remove_waits_for_no_transfer_of_the_same_sandbox_it_is_refused() {
+        let s = sandbox("tr-remove-lock");
+        let v = export(&s.f.ctx(), "sb1", DEFAULT_EXEC_SECS).unwrap();
+        let archive = v["archive"].as_str().unwrap();
+        let m = v["manifest"].as_str().unwrap();
+        let transfers = transfers_dir(&s.f.dir).unwrap();
+        let held = lock(&transfers, "sb1").unwrap();
+        let e = remove(&s.f.ctx(), "sb1", &base(archive), m).unwrap_err();
+        assert_eq!(e, "a transfer of sb1 is running");
+        assert!(Path::new(archive).exists());
+        drop(held);
+        assert_eq!(
+            remove(&s.f.ctx(), "sb1", &base(archive), m).unwrap()["removed"],
+            true
         );
     }
 

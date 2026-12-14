@@ -268,6 +268,20 @@ fn base_tools() -> Value {
                 "required": ["name", "archive", "manifest"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "transfer_remove",
+            "description": "Remove one archive sandbox_export left in osh's transfers folder, on this computer only: no sandbox is touched, so it answers at once. archive is the archive's file name (the last part of the path sandbox_export gave, `NAME-...tar`); a path or another sandbox's archive is refused. The archive's SHA-256 must be the manifest given, else the call fails with `manifest differs` and the archive is kept. Takes the same lock as sandbox_export and sandbox_import (`a transfer of NAME is running`). An archive already gone is not an error: the answer says removed false and `the archive is already gone`, so the call can be repeated. Answers {name, archive, removed}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "The sandbox the archive was exported from."},
+                    "archive": {"type": "string", "description": "The archive's file name, without its folder."},
+                    "manifest": {"type": "string", "description": "The manifest sandbox_export gave."}
+                },
+                "required": ["name", "archive", "manifest"],
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -531,6 +545,11 @@ fn call(p: &Value, ctx: &Ctx) -> Result<Value, Fault> {
             };
             transfer::import(ctx, &n, &archive, &manifest, secs, remove)
         }
+        "transfer_remove" => {
+            let a = args_of(p, &["name", "archive", "manifest"])?;
+            let (n, archive) = (req_str(&a, "name")?, req_str(&a, "archive")?);
+            transfer::remove(ctx, &n, &archive, &req_str(&a, "manifest")?)
+        }
         other => return Err(invalid(format!("unknown tool `{other}`"))),
     };
     let is_error = result.is_err();
@@ -657,7 +676,8 @@ mod tests {
                 "image_build",
                 "image_delete",
                 "sandbox_export",
-                "sandbox_import"
+                "sandbox_import",
+                "transfer_remove"
             ]
         );
         for x in t {
@@ -799,6 +819,23 @@ mod tests {
                 "sandbox_import",
                 json!({"name": "w1", "archive": "/x.tar", "manifest": m, "files": 3}),
             ),
+            ("transfer_remove", json!({"name": "w1", "manifest": m})),
+            (
+                "transfer_remove",
+                json!({"name": "w1", "archive": "w1-1.tar"}),
+            ),
+            (
+                "transfer_remove",
+                json!({"archive": "w1-1.tar", "manifest": m}),
+            ),
+            (
+                "transfer_remove",
+                json!({"name": "w1", "archive": 1, "manifest": m}),
+            ),
+            (
+                "transfer_remove",
+                json!({"name": "w1", "archive": "w1-1.tar", "manifest": m, "exec_secs": 5}),
+            ),
         ] {
             assert_eq!(e(tool, args.clone())["code"], -32602, "{tool} {args}");
         }
@@ -843,6 +880,43 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("manifest differs"));
+        let rm = tool("transfer_remove");
+        assert_eq!(
+            rm["inputSchema"]["required"],
+            json!(["name", "archive", "manifest"])
+        );
+        assert!(rm["inputSchema"]["properties"]["exec_secs"].is_null());
+        let d = rm["description"].as_str().unwrap();
+        assert!(
+            d.contains("manifest differs") && d.contains("already gone"),
+            "{d}"
+        );
+    }
+
+    #[test]
+    fn transfer_remove_runs_on_this_machine_and_refuses_a_path() {
+        let f = Fake::new("mcp-transfer-remove");
+        let c = f.ctx();
+        let r = ask(
+            &call_line(
+                "transfer_remove",
+                json!({"name": "w1", "archive": "/etc/hosts", "manifest": "0".repeat(64)}),
+            ),
+            &c,
+        );
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        assert!(text_json(&r)["error"].as_str().unwrap().contains("archive"));
+        let r = ask(
+            &call_line(
+                "transfer_remove",
+                json!({"name": "w1", "archive": "w1-1.tar", "manifest": "0".repeat(64)}),
+            ),
+            &c,
+        );
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        assert_eq!(text_json(&r)["removed"], false);
+        assert_eq!(f.calls(), "");
+        assert!(std::path::Path::new("/etc/hosts").exists());
     }
 
     fn text_json(r: &Value) -> Value {
