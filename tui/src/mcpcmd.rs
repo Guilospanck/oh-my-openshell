@@ -20,6 +20,7 @@ const USAGE: &str = "usage: osh mcp [--gateway G]\n\
        osh mcp status   say whether the server is on\n\
        osh mcp secret set NAME|list|remove NAME    store a token (hidden prompt) a spec's repo.env_var may name\n\
        osh mcp provider add NAME    create a provider that needs a credential (hidden prompt), for a spec's providers\n\
+       osh mcp provider update NAME    replace an existing provider's credential (hidden prompt, or stdin)\n\
 Serves MCP over stdio (newline-delimited JSON-RPC). What agents may do is set in osh.toml \
 (see `osh config`): mcp.allow_share lets specs mount host folders inside the directories in \
 mcp.share_roots, and mcp.repo_vars lists the variables a spec's repo.env_var may name. \
@@ -38,6 +39,8 @@ enum Mode {
     Secret(SecretAct),
     /// `osh mcp provider add NAME`.
     ProviderAdd(String),
+    /// `osh mcp provider update NAME`.
+    ProviderUpdate(String),
     Status,
     /// `--yes` given: run the steps without asking.
     Service(Verb, bool),
@@ -83,8 +86,9 @@ fn mode(args: &[String]) -> Result<Mode, String> {
     if args.first().map(String::as_str) == Some("provider") {
         return match &args[1..] {
             [v, name] if v == "add" => Ok(Mode::ProviderAdd(name.clone())),
+            [v, name] if v == "update" => Ok(Mode::ProviderUpdate(name.clone())),
             _ => Err(
-                "usage: osh mcp provider add NAME (the credential is asked for, never an argument)"
+                "usage: osh mcp provider add NAME | osh mcp provider update NAME (the credential is asked for, never an argument)"
                     .into(),
             ),
         };
@@ -602,9 +606,58 @@ fn provider_add_cmd(name: &str) -> i32 {
     }
 }
 
+/// Replace the credentials of the existing provider `name`: each is read hidden from a terminal,
+/// or from stdin when it is not one (`printf %s "$T" | osh mcp provider update claude-code`).
+/// Only `Updated credentials for NAME` is printed; errors never hold the value.
+fn provider_update_cmd(name: &str) -> i32 {
+    let dir = osh_core::assets::data_dir();
+    let snap = osh_core::settings::load(&dir, &|k| std::env::var_os(k));
+    let (ctx, warnings) = build_ctx(None, &snap);
+    for line in warnings {
+        eprintln!("{line}");
+    }
+    let keys = match osh_core::ops::provider_update_keys(&ctx, name) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("osh: mcp: {e}");
+            return 1;
+        }
+    };
+    let mut values = Vec::new();
+    for key in keys {
+        match read_hidden(&format!("New {key} for {name} (input is hidden): ")) {
+            Ok(v) if !v.trim().is_empty() => values.push((key, v.trim().to_string())),
+            Ok(_) => {
+                eprintln!("osh: mcp: {key} is empty; nothing was changed");
+                return 2;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                eprintln!("\nosh: mcp: cancelled; nothing was changed");
+                return 130;
+            }
+            Err(e) => {
+                eprintln!("osh: mcp: cannot read the credential: {e}");
+                return 1;
+            }
+        }
+    }
+    // `provider_update` already redacts; doing it again here keeps the promise local.
+    match osh_core::ops::provider_update(&ctx, name, &values) {
+        Ok(_) => {
+            println!("Updated credentials for {name}");
+            0
+        }
+        Err(e) => {
+            eprintln!("osh: mcp: {}", osh_core::cli::redact(&e, &values));
+            1
+        }
+    }
+}
+
 pub fn run(args: &[String]) -> i32 {
     let gateway = match mode(args) {
         Ok(Mode::ProviderAdd(name)) => return provider_add_cmd(&name),
+        Ok(Mode::ProviderUpdate(name)) => return provider_update_cmd(&name),
         Ok(Mode::Stdio(g)) => g,
         Ok(Mode::Serve) => return serve_cmd(),
         Ok(Mode::Token) => return token_cmd(),
@@ -731,9 +784,28 @@ mod tests {
     }
 
     #[test]
+    fn mode_accepts_provider_update() {
+        assert_eq!(
+            mode(&a(&["provider", "update", "claude-code"])),
+            Ok(Mode::ProviderUpdate("claude-code".into()))
+        );
+        for bad in [
+            &["provider", "update"][..],
+            &["provider", "update", "a", "b"],
+        ] {
+            assert!(mode(&a(bad)).is_err(), "{bad:?}");
+        }
+        let e = mode(&a(&["provider", "nope", "a"])).unwrap_err();
+        assert!(e.contains("provider update NAME"), "{e}");
+    }
+
+    #[test]
     fn a_value_is_never_a_command_line_argument() {
         // `set NAME VALUE` would put the token in argv and in history: refused.
         assert!(mode(&a(&["secret", "set", "T", "github_pat_x"])).is_err());
+        // The same for a provider's credential.
+        let e = mode(&a(&["provider", "update", "claude-code", "sk-ant-oat01-x"])).unwrap_err();
+        assert!(!e.contains("sk-ant-oat01-x"), "{e}");
     }
 
     #[test]

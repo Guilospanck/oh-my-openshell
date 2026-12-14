@@ -398,10 +398,39 @@ pub fn provider_keys(ctx: &Ctx, id: &str) -> Result<Vec<String>, String> {
     }
     if cli::providers()?.iter().any(|p| p.name == id) {
         return Err(format!(
-            "provider {id} already exists: change its credential in the osh dashboard (Providers tab)"
+            "provider {id} already exists: replace its credential with `osh mcp provider update {id}` (hidden prompt, or stdin) or in the osh dashboard (Providers tab)"
         ));
     }
     Ok(keys)
+}
+
+/// The variables `osh mcp provider update ID` asks for: a shipped profile that declares a
+/// credential, for a provider that is already on the gateway.
+pub fn provider_update_keys(ctx: &Ctx, id: &str) -> Result<Vec<String>, String> {
+    target(ctx)?;
+    if !cli::profile_ids(&ctx.dir).iter().any(|p| p == id) {
+        return Err(format!("no provider profile named {id:?}"));
+    }
+    let keys = cli::profile_env_keys(&ctx.dir, id);
+    if keys.is_empty() {
+        return Err(format!(
+            "{id} needs no credential: there is nothing to update"
+        ));
+    }
+    if !cli::providers()?.iter().any(|p| p.name == id) {
+        return Err(format!(
+            "no provider {id} on the gateway: create it first with `osh mcp provider add {id}`"
+        ));
+    }
+    Ok(keys)
+}
+
+/// Replace the credentials of the existing provider `id` (one value per `provider_update_keys`
+/// name). The values reach `openshell` through its environment, never its arguments, and are
+/// removed from any error.
+pub fn provider_update(ctx: &Ctx, id: &str, values: &[(String, String)]) -> Result<String, String> {
+    provider_update_keys(ctx, id)?;
+    cli::update_credentials(id, values)
 }
 
 /// Create the provider `id` with the credentials the user typed (one value per `provider_keys`
@@ -1357,6 +1386,7 @@ pub(crate) mod tests {
         "OSH_FAKE_GATEWAY_INFO",
         "OSH_FAKE_FAIL",
         "OSH_FAKE_FAIL_ONCE",
+        "OSH_FAKE_FAIL_ECHO",
         "OSH_FAKE_EXEC_EXIT",
         "OSH_FAKE_EXEC_STDOUT",
         "OSH_FAKE_EXEC_STDERR",
@@ -2612,6 +2642,65 @@ pub(crate) mod tests {
             assert!(guide.contains(want), "{want}");
         }
         assert!(v["dockerfiles"].to_string().contains("claude-code:latest"));
+    }
+
+    #[test]
+    fn provider_update_replaces_a_credential_through_the_environment_only() {
+        let f = Fake::new("provider-update");
+        with_image_and_profiles(&f);
+        let value = "sk-ant-oat01-SECRETVALUE";
+        let values = vec![("GITHUB_TOKEN".to_string(), value.to_string())];
+        // Not on the gateway yet: refused, pointing at `provider add`, nothing updated.
+        let e = provider_update(&f.ctx(), "github", &values).unwrap_err();
+        assert!(e.contains("osh mcp provider add github"), "{e}");
+        // A profile that declares no credential, and an unknown one: refused.
+        let e = provider_update_keys(&f.ctx(), "rust").unwrap_err();
+        assert!(e.contains("needs no credential"), "{e}");
+        assert!(provider_update_keys(&f.ctx(), "nope").is_err());
+        assert!(!f.calls().contains("provider update"), "{}", f.calls());
+        std::env::set_var(
+            "OSH_FAKE_PROVIDERS",
+            r#"{"providers":[{"name":"github","type":"github","credential_keys":["GITHUB_TOKEN"]}]}"#,
+        );
+        assert_eq!(
+            provider_update_keys(&f.ctx(), "github").unwrap(),
+            ["GITHUB_TOKEN"]
+        );
+        std::env::set_var("OSH_FAKE_ENV_KEYS", "GITHUB_TOKEN");
+        let msg = provider_update(&f.ctx(), "github", &values).unwrap();
+        assert!(msg.starts_with("Updated credentials for github"), "{msg}");
+        assert!(!msg.contains(value), "{msg}");
+        let calls = f.calls();
+        assert!(
+            calls
+                .contains("provider update github --credential GITHUB_TOKEN\nenv GITHUB_TOKEN set"),
+            "{calls}"
+        );
+        assert!(
+            !calls.contains(value),
+            "the value is never an argument: {calls}"
+        );
+        // The existing-provider refusal of `provider add` now names the update command.
+        let e = provider_keys(&f.ctx(), "github").unwrap_err();
+        assert!(e.contains("osh mcp provider update github"), "{e}");
+    }
+
+    #[test]
+    fn a_failed_provider_update_never_shows_the_value() {
+        let f = Fake::new("provider-update-fail");
+        with_image_and_profiles(&f);
+        std::env::set_var(
+            "OSH_FAKE_PROVIDERS",
+            r#"{"providers":[{"name":"github","type":"github","credential_keys":["GITHUB_TOKEN"]}]}"#,
+        );
+        std::env::set_var("OSH_FAKE_FAIL", "provider update");
+        std::env::set_var("OSH_FAKE_FAIL_ECHO", "GITHUB_TOKEN");
+        let value = "sk-ant-oat01-SECRETVALUE";
+        let values = vec![("GITHUB_TOKEN".to_string(), value.to_string())];
+        let e = provider_update(&f.ctx(), "github", &values).unwrap_err();
+        assert!(e.contains("fake failure: bad value"), "{e}");
+        assert!(!e.contains(value), "{e}");
+        assert!(!e.contains("SECRETVALUE"), "{e}");
     }
 
     #[test]

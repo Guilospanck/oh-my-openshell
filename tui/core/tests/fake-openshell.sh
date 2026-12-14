@@ -12,6 +12,9 @@
 #   OSH_FAKE_POLICY       stdout of `policy get` (default {"policy":{}})
 #   OSH_FAKE_FAIL         when the joined argv contains this text, print "fake failure" on
 #                         stderr and exit 1 (the call is still logged)
+#   OSH_FAKE_FAIL_ECHO    with OSH_FAKE_FAIL: the failure message also prints the value of the
+#                         variable this names, like a CLI that echoes its input back in an error
+#                         (tests prove osh removes it before the message goes anywhere)
 #   OSH_FAKE_FAIL_ONCE    the same, for the first matching call only (a marker file next to
 #                         the log remembers it), so a retry sees a changed gateway
 #   OSH_FAKE_EXEC_EXIT    exit code of `sandbox exec` (default 0)
@@ -39,7 +42,11 @@ for key in ${OSH_FAKE_ENV_KEYS:-}; do
 done
 
 if [ -n "${OSH_FAKE_FAIL:-}" ] && [[ "$*" == *"$OSH_FAKE_FAIL"* ]]; then
-    echo "fake failure" >&2
+    if [ -n "${OSH_FAKE_FAIL_ECHO:-}" ]; then
+        echo "fake failure: bad value ${!OSH_FAKE_FAIL_ECHO:-}" >&2
+    else
+        echo "fake failure" >&2
+    fi
     exit 1
 fi
 if [ -n "${OSH_FAKE_FAIL_ONCE:-}" ] && [[ "$*" == *"$OSH_FAKE_FAIL_ONCE"* ]] &&

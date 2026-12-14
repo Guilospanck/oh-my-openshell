@@ -1363,17 +1363,33 @@ pub fn create_provider(
     exec("openshell", &args, values).map(|_| format!("Created provider {name}"))
 }
 
+/// Replace a provider's credentials. The values go to `openshell` in its environment only, and
+/// an error has every value removed (a CLI may echo its input back in a message).
 pub fn update_credentials(name: &str, values: &[(String, String)]) -> Result<String, String> {
     for (k, _) in values {
         let args: Vec<String> = ["provider", "update", name, "--credential", k]
             .iter()
             .map(|s| s.to_string())
             .collect();
-        exec("openshell", &args, values)?;
+        exec("openshell", &args, values).map_err(|e| redact(&e, values))?;
     }
     Ok(format!(
         "Updated credentials for {name}. Start a new client process to pick them up."
     ))
+}
+
+/// `text` with every credential value in `values` (as given and trimmed) replaced by
+/// `[redacted]`.
+pub fn redact(text: &str, values: &[(String, String)]) -> String {
+    let mut out = text.to_string();
+    for (_, v) in values {
+        for v in [v.as_str(), v.trim()] {
+            if !v.is_empty() {
+                out = out.replace(v, "[redacted]");
+            }
+        }
+    }
+    out
 }
 
 /// One thing `sync-agents` can put into a sandbox.
@@ -2632,6 +2648,19 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn redact_removes_each_value_as_given_and_trimmed() {
+        let v = vec![("K".to_string(), " tok123\n".to_string())];
+        assert_eq!(redact("bad tok123 here", &v), "bad [redacted] here");
+        assert_eq!(redact("raw  tok123\n!", &v), "raw [redacted]!");
+        let empty = vec![("K".to_string(), "  ".to_string())];
+        assert_eq!(
+            redact("a b", &empty),
+            "a b",
+            "an empty value removes nothing"
+        );
+    }
 
     #[test]
     fn container_programs_follow_the_selected_runtime() {
