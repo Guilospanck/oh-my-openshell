@@ -23,65 +23,39 @@ pub const DEFAULT_EXEC_SECS: u64 = 600;
 /// The most a caller may ask for one step.
 pub const MAX_EXEC_SECS: u64 = 86_400;
 
-/// Name of the archive an export stages in the sandbox's workspace. The dashboard's `T` uses the
-/// same name, so a stage either one left behind is cleared before the next pack.
-const STAGE_OUT: &str = ".osh-transfer.tar";
-/// Name of the archive an import stages in the new sandbox's home.
-const STAGE_IN: &str = ".osh-transfer-in.tar";
+/// The archive an export stages in the sandbox's workspace is `.osh-transfer-STAMP.tar`, and the
+/// one an import uploads into the new home `.osh-transfer-in-STAMP.tar`: each run has its own,
+/// so a run osh lost track of never shares a file with the next. The export script removes
+/// every `.osh-transfer*.tar` of earlier runs (the dashboard's `T` stages `.osh-transfer.tar`),
+/// and the import every other `.osh-transfer-in*.tar`.
+fn stage_out(stamp: &str) -> String {
+    format!(".osh-transfer-{stamp}.tar")
+}
+fn stage_in(stamp: &str) -> String {
+    format!(".osh-transfer-in-{stamp}.tar")
+}
 
-/// Pack `$HOME` into the workspace (`openshell sandbox download` reads only there) and prove it.
-/// Prints `osh-export SHA256 FILES BYTES WORKSPACE` on success, `osh-fail REASON` otherwise;
-/// every tool's own output is dropped, since it names files of the home. The stage is excluded
-/// by its exact path when the workspace is inside the home.
-const EXPORT_SCRIPT: &str = r#"S=.osh-transfer.tar
-ws=$(pwd -P) || { echo "osh-fail home"; exit 1; }
-st="$ws/$S"
-fail() { rm -f "$st"; echo "osh-fail $1"; exit 1; }
-home=$(cd "$HOME" && pwd -P) || fail home
-rm -f "$st" || fail stage
-case "$ws" in
-"$home") ex="./$S" ;;
-"$home"/*) ex="./${ws#"$home"/}/$S" ;;
-*) ex= ;;
-esac
-cd "$home" || fail home
-nl='
-'
-[ -z "$(find . -name "*$nl*" 2>/dev/null | head -c 1)" ] || fail newline
-if [ -n "$ex" ]; then
-  tar --hard-dereference --anchored --no-wildcards --exclude="$ex" -cf "$st" . 2>/dev/null || fail "pack $?"
-else
-  tar --hard-dereference -cf "$st" . 2>/dev/null || fail "pack $?"
-fi
-tar -df "$st" >/dev/null 2>&1 || fail "compare $?"
-n=$(find . -type f 2>/dev/null | grep -cvxF -e "$ex")
-a=$(tar -tvf "$st" 2>/dev/null | grep -c '^-')
-[ "$n" = "$a" ] || fail "count $n $a"
-h=$(sha256sum <"$st" | cut -c1-64)
-[ ${#h} -eq 64 ] || fail hash
-b=$(wc -c <"$st" | tr -d ' ')
-printf 'osh-export %s %s %s %s\n' "$h" "$n" "$b" "$ws"
-"#;
+/// The lock folder in the sandbox (see `transfer-common.sh`). osh's tests run the scripts on this
+/// machine, so they point it elsewhere.
+fn sandbox_lock() -> String {
+    if crate::testmode::under_test() {
+        if let Ok(p) = std::env::var("OSH_TRANSFER_SANDBOX_LOCK") {
+            return p;
+        }
+    }
+    "/tmp/osh-transfer.lock".into()
+}
 
-/// Check the uploaded archive (`$1`) has the manifest `$2`, unpack it over `$HOME` keeping the
-/// modes, and compare every member with what landed. Prints `osh-import SHA256 FILES` on
-/// success, `osh-fail REASON` otherwise. The stage is removed on every path the shell sees.
-const IMPORT_SCRIPT: &str = r#"st=$1
-m=$2
-fail() { rm -f "$st"; echo "osh-fail $1"; exit 1; }
-[ -f "$st" ] || fail missing
-h=$(sha256sum <"$st" | cut -c1-64)
-[ "$h" = "$m" ] || fail differs
-home=$(cd "$HOME" && pwd -P) || fail home
-cd "$home" || fail home
-case "$st" in "$home"/*) rel="./${st#"$home"/}" ;; *) rel= ;; esac
-if [ -n "$rel" ] && tar -tf "$st" 2>/dev/null | grep -qxF -e "$rel"; then fail stage; fi
-tar -xpf "$st" 2>/dev/null || fail "unpack $?"
-tar -df "$st" >/dev/null 2>&1 || fail "compare $?"
-a=$(tar -tvf "$st" 2>/dev/null | grep -c '^-')
-rm -f "$st" || fail stage
-printf 'osh-import %s %s\n' "$h" "$a"
-"#;
+/// The export and import scripts, each after the shared head (the lock and the compare). Their
+/// own head comments say what they take and print.
+const EXPORT_SCRIPT: &str = concat!(
+    include_str!("transfer-common.sh"),
+    include_str!("transfer-export.sh")
+);
+const IMPORT_SCRIPT: &str = concat!(
+    include_str!("transfer-common.sh"),
+    include_str!("transfer-import.sh")
+);
 
 /// How long the small helper steps (finding the home, clearing a stage) may take.
 const SHORT_SECS: u64 = 60;
@@ -165,8 +139,9 @@ fn stamp() -> String {
     format!("{nanos}-{}", std::process::id())
 }
 
-/// Run `script` in the sandbox as `sh -c script sh ARGS...` (arguments are never spliced into the
-/// text): its exit code, stdout and stderr.
+/// Run `script` in the sandbox as `timeout -k 5 SECS sh -c script sh ARGS...` (arguments are
+/// never spliced into the text): its exit code, stdout and stderr. The `timeout` ends the work in
+/// the sandbox by itself even when this process is gone and the gateway keeps it running.
 fn run(
     ctx: &Ctx,
     name: &str,
@@ -174,7 +149,10 @@ fn run(
     args: &[&str],
     secs: u64,
 ) -> Result<(i32, String, String), String> {
-    let mut argv: Vec<String> = ["sh", "-c", script, "sh"].map(String::from).to_vec();
+    let secs_arg = secs.to_string();
+    let mut argv: Vec<String> = ["timeout", "-k", "5", &secs_arg, "sh", "-c", script, "sh"]
+        .map(String::from)
+        .to_vec();
     argv.extend(args.iter().map(|a| a.to_string()));
     let (code, out, err) = ops::run_in_sandbox(ctx, name, &argv, secs, false)?;
     Ok((
@@ -223,6 +201,10 @@ fn no_result(code: i32, err: &str) -> String {
     }
 }
 
+/// A run that osh lost track of (its process was killed) still works in the sandbox; its
+/// `timeout` ends it within `exec_secs`.
+const BUSY: &str = "an earlier transfer is still running in the sandbox; wait for it to end (at most exec_secs) and try again";
+
 fn export_failure(reason: &str) -> String {
     let mut w = reason.split(' ');
     match (w.next(), w.next(), w.next()) {
@@ -232,6 +214,9 @@ fn export_failure(reason: &str) -> String {
         (Some("compare"), Some(c), _) => format!("the archive could not be compared with the home (tar --compare exit {c}; the sandbox needs GNU tar)"),
         (Some("count"), Some(n), Some(a)) => format!("the home holds {n} files but the archive {a}: the home changed while it was packed"),
         (Some("newline"), _, _) => "a file name in the home holds a line break, which the export cannot count; rename it and export again".into(),
+        (Some("device"), _, _) => "the home holds a device file, which a sandbox user cannot make again on import; remove it and export again".into(),
+        (Some("busy"), _, _) => BUSY.into(),
+        (Some("lock"), _, _) => "the transfer lock in the sandbox could not be taken (/tmp is not writable?)".into(),
         (Some("home"), _, _) => "the sandbox's home folder could not be found".into(),
         (Some("stage"), _, _) => "the staged archive of an earlier transfer could not be removed".into(),
         (Some("hash"), _, _) => "the archive could not be hashed (sha256sum)".into(),
@@ -243,9 +228,12 @@ fn import_failure(reason: &str) -> String {
     let mut w = reason.split(' ');
     match (w.next(), w.next()) {
         (Some("missing"), _) => "the archive did not arrive in the sandbox's home".into(),
-        (Some("differs"), _) => "manifest differs: the archive that reached the sandbox is not the one exported".into(),
+        (Some("differs"), _) => "manifest differs: the archive that reached the sandbox is not the one exported, or it arrived incomplete (is the sandbox's disk full?)".into(),
         (Some("home"), _) => "the sandbox's home folder could not be found".into(),
-        (Some("stage"), _) => "the archive holds a file at osh's staging path, or the stage could not be removed".into(),
+        (Some("inside"), _) => "the archive holds a file at osh's staging path".into(),
+        (Some("stage"), _) => "a staged archive in the sandbox's home could not be removed".into(),
+        (Some("busy"), _) => BUSY.into(),
+        (Some("lock"), _) => "the transfer lock in the sandbox could not be taken (/tmp is not writable?)".into(),
         (Some("unpack"), Some(c)) => format!("unpacking failed (tar exit {c})"),
         (Some("compare"), Some("1")) => "manifest differs: after unpacking, the home does not match the archive (tar --compare found a difference)".into(),
         (Some("compare"), Some(c)) => format!("the home could not be compared with the archive (tar --compare exit {c}; the sandbox needs GNU tar)"),
@@ -253,9 +241,19 @@ fn import_failure(reason: &str) -> String {
     }
 }
 
-/// What the export script proved: the archive's SHA-256, its regular files, its size and the
-/// workspace it was staged in.
-fn export_result(code: i32, out: &str, err: &str) -> Result<(String, u64, u64, String), String> {
+/// What the export script proved.
+struct Packed {
+    manifest: String,
+    files: u64,
+    bytes: u64,
+    /// The workspace is inside the home, so it is in the archive too.
+    ws_in_home: bool,
+    ws: String,
+}
+
+/// What the export script proved: the archive's SHA-256, its regular files, its size, whether
+/// the workspace is in the home, and the workspace it was staged in.
+fn export_result(code: i32, out: &str, err: &str) -> Result<Packed, String> {
     if let Some(r) = tagged(out, "osh-fail ") {
         return Err(export_failure(r));
     }
@@ -263,16 +261,25 @@ fn export_result(code: i32, out: &str, err: &str) -> Result<(String, u64, u64, S
     let Some(line) = line else {
         return Err(no_result(code, err));
     };
-    let mut w = line.splitn(4, ' ');
-    let (h, n, b, ws) = (w.next(), w.next(), w.next(), w.next());
+    let mut w = line.splitn(5, ' ');
+    let (h, n, b, i, ws) = (w.next(), w.next(), w.next(), w.next(), w.next());
     match (
         h,
         n.and_then(|n| n.parse().ok()),
         b.and_then(|b| b.parse().ok()),
+        i,
         ws,
     ) {
-        (Some(h), Some(n), Some(b), Some(ws)) if is_sha256(h) && ws.starts_with('/') => {
-            Ok((h.to_string(), n, b, ws.to_string()))
+        (Some(h), Some(files), Some(bytes), Some(i @ ("0" | "1")), Some(ws))
+            if is_sha256(h) && ws.starts_with('/') =>
+        {
+            Ok(Packed {
+                manifest: h.to_string(),
+                files,
+                bytes,
+                ws_in_home: i == "1",
+                ws: ws.to_string(),
+            })
         }
         _ => Err("the export in the sandbox gave a result osh cannot read".into()),
     }
@@ -302,9 +309,11 @@ fn only_file(dir: &Path) -> Result<PathBuf, String> {
 }
 
 /// Pack the home of sandbox `name` into an archive under `<data>/transfers/` and prove it (see
-/// the module doc). Answers `{name, archive, manifest, files, bytes}`: `files` counts the
-/// regular files of the home, `bytes` is the archive's size. On any failure no archive is left
-/// on this machine, and the stage in the sandbox is removed on every path.
+/// the module doc). Answers `{name, archive, manifest, files, bytes, workspace_in_home}`:
+/// `files` counts the regular files of the home, `bytes` is the archive's size, and
+/// `workspace_in_home` is false when the workspace is outside the home and so not in the
+/// archive. On any failure no archive is left on this machine, and the stage in the sandbox is
+/// removed on every path.
 pub fn export(ctx: &Ctx, name: &str, exec_secs: u64) -> Result<Value, String> {
     ops::check_name(name)?;
     check_secs(exec_secs)?;
@@ -313,15 +322,16 @@ pub fn export(ctx: &Ctx, name: &str, exec_secs: u64) -> Result<Value, String> {
     let _held = lock(&transfers, name)?;
     let stamp = stamp();
     let part = transfers.join(format!(".part-{name}-{stamp}"));
-    let result = export_held(ctx, name, exec_secs, &transfers, &part, &stamp);
+    let stage = stage_out(&stamp);
+    let result = export_held(ctx, name, exec_secs, &transfers, &part, &stamp, &stage);
     let _ = fs::remove_dir_all(&part);
     // The stage is a full copy of the home: it must not stay behind, whatever happened above.
-    let clear = format!("rm -f \"$(pwd -P)/{STAGE_OUT}\"");
-    let cleared = matches!(run(ctx, name, &clear, &[], SHORT_SECS), Ok((0, _, _)));
+    let clear = "rm -f \"$(pwd -P)/$1\"";
+    let cleared = matches!(run(ctx, name, clear, &[&stage], SHORT_SECS), Ok((0, _, _)));
     let mut v = result.map_err(|e| format!("export of {name} failed: {e}"))?;
     if !cleared {
         v["note"] = json!(format!(
-            "the staged copy {STAGE_OUT} in the sandbox's workspace could not be removed"
+            "the staged copy {stage} in the sandbox's workspace could not be removed"
         ));
     }
     Ok(v)
@@ -334,11 +344,14 @@ fn export_held(
     transfers: &Path,
     part: &Path,
     stamp: &str,
+    stage: &str,
 ) -> Result<Value, String> {
-    let (code, out, err) = run(ctx, name, EXPORT_SCRIPT, &[], secs)?;
-    let (manifest, files, bytes, ws) = export_result(code, &out, &err)?;
+    let lk = sandbox_lock();
+    let secs_arg = secs.to_string();
+    let (code, out, err) = run(ctx, name, EXPORT_SCRIPT, &[stage, &lk, &secs_arg], secs)?;
+    let p = export_result(code, &out, &err)?;
     private_dir(part)?;
-    let remote = format!("{}/{STAGE_OUT}", ws.trim_end_matches('/'));
+    let remote = format!("{}/{stage}", p.ws.trim_end_matches('/'));
     let args = [
         "sandbox",
         "download",
@@ -351,23 +364,37 @@ fn export_held(
     move_file(args, secs).map_err(|e| format!("the download of the archive failed: {e}"))?;
     let got = only_file(part)?;
     let size = fs::metadata(&got).map(|m| m.len()).unwrap_or(u64::MAX);
-    if size != bytes || sha256_file(&got)? != manifest {
+    if size != p.bytes || sha256_file(&got)? != p.manifest {
         return Err(
             "the archive on this computer does not match the one packed in the sandbox (size or SHA-256)"
                 .into(),
         );
     }
-    fs::set_permissions(&got, fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("{}: {e}", got.display()))?;
     let archive = transfers.join(format!("{name}-{stamp}.tar"));
-    fs::rename(&got, &archive).map_err(|e| format!("{}: {e}", archive.display()))?;
+    keep(&got, &archive, transfers)?;
     Ok(json!({
         "name": name,
         "archive": archive.to_string_lossy(),
-        "manifest": manifest,
-        "files": files,
-        "bytes": bytes,
+        "manifest": p.manifest,
+        "files": p.files,
+        "bytes": p.bytes,
+        "workspace_in_home": p.ws_in_home,
     }))
+}
+
+/// Move the proven download `from` to `to` in `dir`, mode 0600, and make it last: the caller may
+/// delete the sandbox as soon as the export answers, so the archive is on the disk (file and
+/// folder synced; on macOS `sync_all` is `F_FULLFSYNC`) before that answer, not only in the cache.
+fn keep(from: &Path, to: &Path, dir: &Path) -> Result<(), String> {
+    let at = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    fs::set_permissions(from, fs::Permissions::from_mode(0o600)).map_err(|e| at(from, e))?;
+    File::open(from)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| at(from, e))?;
+    fs::rename(from, to).map_err(|e| at(to, e))?;
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| at(dir, e))
 }
 
 /// `archive` as a regular file directly in `transfers` (after symlinks are resolved), not one of
@@ -394,12 +421,13 @@ fn archive_in(transfers: &Path, archive: &str) -> Result<PathBuf, String> {
     Ok(c)
 }
 
-/// The sandbox user's home, or an error: a guess would send the archive somewhere else.
+/// The sandbox user's home with its symlinks resolved (the import script compares the stage's
+/// path with the resolved home), or an error: a guess would send the archive somewhere else.
 fn sandbox_home(ctx: &Ctx, name: &str) -> Result<String, String> {
     let (code, out, err) = run(
         ctx,
         name,
-        "printf 'osh-home %s\\n' \"$HOME\"",
+        "h=$(cd \"$HOME\" && pwd -P) && printf 'osh-home %s\\n' \"$h\"",
         &[],
         SHORT_SECS,
     )?;
@@ -447,9 +475,20 @@ pub fn import(
         ));
     }
     let home = sandbox_home(ctx, name).map_err(kept)?;
-    let stage = format!("{home}/{STAGE_IN}");
-    let up = transfers.join(format!(".up-{name}-{}", stamp()));
-    let result = import_held(ctx, name, &file, &up, &home, &stage, manifest, exec_secs);
+    let stamp = stamp();
+    let stage_name = stage_in(&stamp);
+    let stage = format!("{home}/{stage_name}");
+    let up = transfers.join(format!(".up-{name}-{stamp}"));
+    let result = import_held(
+        ctx,
+        name,
+        &file,
+        &up,
+        &home,
+        (&stage_name, &stage),
+        manifest,
+        exec_secs,
+    );
     let _ = fs::remove_dir_all(&up);
     // The stage is a full copy of the old home: it must not stay in the new one.
     let _ = run(ctx, name, "rm -f \"$1\"", &[&stage], SHORT_SECS);
@@ -478,13 +517,13 @@ fn import_held(
     file: &Path,
     up: &Path,
     home: &str,
-    stage: &str,
+    (stage_name, stage): (&str, &str),
     manifest: &str,
     secs: u64,
 ) -> Result<u64, String> {
     private_dir(up)?;
     // The upload keeps the file's own name, so it goes up under the stage's name.
-    let staged = up.join(STAGE_IN);
+    let staged = up.join(stage_name);
     if fs::hard_link(file, &staged).is_err() {
         fs::copy(file, &staged).map_err(|e| format!("staging the archive: {e}"))?;
     }
@@ -499,7 +538,10 @@ fn import_held(
     .map(String::from)
     .to_vec();
     move_file(args, secs).map_err(|e| format!("the upload of the archive failed: {e}"))?;
-    let (code, out, err) = run(ctx, name, IMPORT_SCRIPT, &[stage, manifest], secs)?;
+    let lk = sandbox_lock();
+    let secs_arg = secs.to_string();
+    let args = [stage, manifest, lk.as_str(), secs_arg.as_str()];
+    let (code, out, err) = run(ctx, name, IMPORT_SCRIPT, &args, secs)?;
     if let Some(r) = tagged(&out, "osh-fail ") {
         return Err(import_failure(r));
     }
@@ -550,29 +592,41 @@ mod tests {
     }
 
     /// GNU tar over the system tar (bsdtar on macOS): GNU-only flags are dropped, `--compare`
-    /// (`-df`) only lists the archive and then exits `OSH_FAKE_TAR_COMPARE` (default 0),
+    /// (`-df`) only lists the archive, then prints `OSH_FAKE_TAR_COMPARE_OUT` (default a content
+    /// difference when it fails) and exits `OSH_FAKE_TAR_COMPARE` (default 0),
     /// `OSH_FAKE_TAR_PACK` is the exit code of a create after it wrote the archive (tar's exit 1
-    /// is "a file changed while it was read"), and `OSH_FAKE_TAR_ADD` names a file a create
-    /// writes after it is done, like a process still running in the sandbox.
+    /// is "a file changed while it was read"), `OSH_FAKE_TAR_UNPACK` that of an extract after it
+    /// unpacked, and `OSH_FAKE_TAR_ADD` names a file a create writes after it is done, like a
+    /// process still running in the sandbox.
     const TAR_STUB: &str = r#"#!/bin/sh
 real=/usr/bin/tar
 [ -x "$real" ] || real=/bin/tar
-n=$#; d=; c=
+n=$#; d=; c=; x=
 while [ "$n" -gt 0 ]; do
   a=$1; shift; n=$((n-1))
   case "$a" in
   --hard-dereference|--anchored|--no-wildcards) ;;
   -df) d=1; set -- "$@" -tf ;;
   -cf) c=1; set -- "$@" "$a" ;;
+  -xpf) x=1; set -- "$@" "$a" ;;
   *) set -- "$@" "$a" ;;
   esac
 done
-if [ -n "$d" ]; then "$real" "$@" >/dev/null || exit 2; exit "${OSH_FAKE_TAR_COMPARE:-0}"; fi
+if [ -n "$d" ]; then
+  "$real" "$@" >/dev/null || exit 2
+  r=${OSH_FAKE_TAR_COMPARE:-0}
+  if [ "$r" != 0 ]; then printf '%s\n' "${OSH_FAKE_TAR_COMPARE_OUT:-./top.txt: Contents differ}"; fi
+  exit "$r"
+fi
 "$real" "$@" || exit $?
 if [ -n "$c" ] && [ -n "${OSH_FAKE_TAR_ADD:-}" ]; then printf 'late' >"$OSH_FAKE_TAR_ADD"; fi
 if [ -n "$c" ] && [ -n "${OSH_FAKE_TAR_PACK:-}" ]; then exit "$OSH_FAKE_TAR_PACK"; fi
+if [ -n "$x" ] && [ -n "${OSH_FAKE_TAR_UNPACK:-}" ]; then exit "$OSH_FAKE_TAR_UNPACK"; fi
 exit 0
 "#;
+
+    /// GNU `timeout -k SECS SECS CMD...` that only runs CMD (macOS has no `timeout`).
+    const TIMEOUT_STUB: &str = "#!/bin/sh\n[ \"$1\" = -k ] && shift 2\nshift\nexec \"$@\"\n";
 
     const SHA_STUB: &str = r#"#!/bin/sh
 for c in /usr/bin/sha256sum /bin/sha256sum /sbin/sha256sum /opt/homebrew/bin/gsha256sum; do
@@ -583,7 +637,9 @@ exec shasum -a 256 "$@"
 
     const TAR_VARS: &[&str] = &[
         "OSH_FAKE_TAR_COMPARE",
+        "OSH_FAKE_TAR_COMPARE_OUT",
         "OSH_FAKE_TAR_PACK",
+        "OSH_FAKE_TAR_UNPACK",
         "OSH_FAKE_TAR_ADD",
     ];
 
@@ -598,7 +654,11 @@ exec shasum -a 256 "$@"
     fn sandbox(tag: &str) -> Sandbox {
         let f = Fake::new(tag);
         let root = f.dir.parent().unwrap().to_path_buf();
-        for (name, body) in [("tar", TAR_STUB), ("sha256sum", SHA_STUB)] {
+        for (name, body) in [
+            ("tar", TAR_STUB),
+            ("sha256sum", SHA_STUB),
+            ("timeout", TIMEOUT_STUB),
+        ] {
             let p = root.join("bin").join(name);
             fs::write(&p, body).unwrap();
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
@@ -613,6 +673,7 @@ exec shasum -a 256 "$@"
         fs::write(home.join("notes/deep/a file.md"), "deep content").unwrap();
         fs::write(home.join("notes/empty"), "").unwrap();
         std::env::set_var("OSH_FAKE_EXEC_RUN", "1");
+        std::env::set_var("OSH_TRANSFER_SANDBOX_LOCK", root.join("sandbox-lock"));
         point_at(&home, &ws);
         Sandbox { f, root, home, ws }
     }
@@ -656,7 +717,7 @@ exec shasum -a 256 "$@"
         assert_eq!(v["manifest"], sha(&archive));
         assert_eq!(v["files"], 3, "every file, not only the top-level entries");
         assert_eq!(v["bytes"], fs::metadata(&archive).unwrap().len());
-        assert!(!s.ws.join(STAGE_OUT).exists(), "the stage is removed");
+        assert!(stages(&s.ws).is_empty(), "the stage is removed");
         let text = v.to_string();
         assert!(
             !text.contains("top.txt") && !text.contains("a file.md"),
@@ -681,7 +742,7 @@ exec shasum -a 256 "$@"
         let e = export(&s.f.ctx(), "sb1", DEFAULT_EXEC_SECS).unwrap_err();
         assert!(e.contains("changed while it was read"), "{e}");
         assert!(archives(&s).is_empty(), "{:?}", archives(&s));
-        assert!(!s.ws.join(STAGE_OUT).exists());
+        assert!(stages(&s.ws).is_empty());
         assert!(
             !s.f.calls().contains("sandbox download"),
             "nothing downloaded"
@@ -704,7 +765,7 @@ exec shasum -a 256 "$@"
         let e = export(&s.f.ctx(), "sb1", DEFAULT_EXEC_SECS).unwrap_err();
         assert!(e.contains("changed after it was packed"), "{e}");
         assert!(archives(&s).is_empty());
-        assert!(!s.ws.join(STAGE_OUT).exists());
+        assert!(stages(&s.ws).is_empty());
     }
 
     #[test]
@@ -723,7 +784,7 @@ exec shasum -a 256 "$@"
         let e = export(&s.f.ctx(), "sb1", DEFAULT_EXEC_SECS).unwrap_err();
         assert!(e.contains("does not match"), "{e}");
         assert!(archives(&s).is_empty(), "{:?}", archives(&s));
-        assert!(!s.ws.join(STAGE_OUT).exists());
+        assert!(stages(&s.ws).is_empty());
     }
 
     #[test]
@@ -733,7 +794,7 @@ exec shasum -a 256 "$@"
         let e = export(&s.f.ctx(), "sb1", DEFAULT_EXEC_SECS).unwrap_err();
         assert!(e.contains("download"), "{e}");
         assert!(archives(&s).is_empty());
-        assert!(!s.ws.join(STAGE_OUT).exists());
+        assert!(stages(&s.ws).is_empty());
     }
 
     #[test]
@@ -742,7 +803,7 @@ exec shasum -a 256 "$@"
         point_at(&s.home, &s.home);
         let v = export(&s.f.ctx(), "sb1", DEFAULT_EXEC_SECS).unwrap();
         assert_eq!(v["files"], 3);
-        assert!(!s.home.join(STAGE_OUT).exists());
+        assert!(stages(&s.home).is_empty());
     }
 
     /// Export from the sandbox's home, then aim the sandbox at a new, different home.
@@ -776,7 +837,7 @@ exec shasum -a 256 "$@"
             home2.join("already-there").exists(),
             "files only in the new home stay"
         );
-        assert!(!home2.join(STAGE_IN).exists(), "the stage is removed");
+        assert!(stages(&home2).is_empty(), "the stage is removed");
         assert!(Path::new(&archive).exists());
         let text = r.to_string();
         assert!(!text.contains("top.txt"), "{text}");
@@ -816,7 +877,7 @@ exec shasum -a 256 "$@"
         let e = import(&s.f.ctx(), "sb1", archive, m, DEFAULT_EXEC_SECS, true).unwrap_err();
         assert!(e.contains("manifest differs"), "{e}");
         assert!(Path::new(archive).exists(), "the archive is kept");
-        assert!(!home2.join(STAGE_IN).exists(), "the stage is removed");
+        assert!(stages(&home2).is_empty(), "the stage is removed");
     }
 
     #[test]
@@ -903,9 +964,18 @@ exec shasum -a 256 "$@"
         );
         assert!(EXPORT_SCRIPT.contains("|| fail \"pack $?\""));
         assert!(
-            EXPORT_SCRIPT.contains("tar -df \"$st\""),
+            EXPORT_SCRIPT.contains("tar -df \"$1\"")
+                && EXPORT_SCRIPT.contains("same \"$st\" || fail \"compare $?\""),
             "compared with the home"
         );
+        assert!(IMPORT_SCRIPT.contains("same \"$st\" ||"));
+        for s in [EXPORT_SCRIPT, IMPORT_SCRIPT] {
+            assert!(s.contains("unset TAR_OPTIONS") && s.contains("umask 077"));
+            assert!(
+                !s.contains("sandbox download"),
+                "the fake matches argv on it"
+            );
+        }
         assert!(EXPORT_SCRIPT.contains("--hard-dereference"));
         assert!(IMPORT_SCRIPT.contains("tar -xpf") && IMPORT_SCRIPT.contains("tar -df"));
         for s in [EXPORT_SCRIPT, IMPORT_SCRIPT] {
@@ -942,5 +1012,190 @@ exec shasum -a 256 "$@"
         fs::remove_dir_all(&t).unwrap();
         std::os::unix::fs::symlink(&s.root, &t).unwrap();
         assert!(transfers_dir(&s.f.dir).is_err());
+    }
+
+    #[test]
+    fn each_run_has_its_own_stages_and_runs_under_timeout_in_the_sandbox() {
+        let s = sandbox("tr-stages");
+        let (v, _) = exported(&s);
+        let calls = s.f.calls();
+        assert!(calls.contains("-- timeout -k 5 600 sh -c"), "{calls}");
+        let dl = calls
+            .lines()
+            .find(|l| l.contains("sandbox download"))
+            .unwrap();
+        assert!(
+            dl.contains("/.osh-transfer-") && !dl.contains("/.osh-transfer.tar"),
+            "{dl}"
+        );
+        let archive = v["archive"].as_str().unwrap();
+        let m = v["manifest"].as_str().unwrap();
+        import(&s.f.ctx(), "sb1", archive, m, DEFAULT_EXEC_SECS, false).unwrap();
+        let calls = s.f.calls();
+        let up = calls
+            .lines()
+            .find(|l| l.contains("sandbox upload"))
+            .unwrap();
+        assert!(up.contains("/.osh-transfer-in-"), "{up}");
+    }
+
+    #[test]
+    fn a_stale_import_stage_in_the_home_is_removed_and_not_exported() {
+        let s = sandbox("tr-stale");
+        fs::write(s.home.join(".osh-transfer-in.tar"), "stale").unwrap();
+        fs::write(s.home.join(".osh-transfer-in-1-2.tar"), "stale").unwrap();
+        let v = export(&s.f.ctx(), "sb1", DEFAULT_EXEC_SECS).unwrap();
+        assert_eq!(v["files"], 3, "{v}");
+        let list = std::process::Command::new("tar")
+            .arg("-tf")
+            .arg(v["archive"].as_str().unwrap())
+            .output()
+            .unwrap();
+        let list = String::from_utf8_lossy(&list.stdout);
+        assert!(!list.contains(".osh-transfer-in"), "{list}");
+        assert!(!s.home.join(".osh-transfer-in.tar").exists());
+    }
+
+    #[test]
+    fn ownership_alone_does_not_fail_the_proof_but_any_other_difference_does() {
+        let s = sandbox("tr-owner");
+        std::env::set_var("OSH_FAKE_TAR_COMPARE", "1");
+        std::env::set_var(
+            "OSH_FAKE_TAR_COMPARE_OUT",
+            "./top.txt: Uid differs\n./notes: Gid differs",
+        );
+        let (v, _) = exported(&s);
+        let archive = v["archive"].as_str().unwrap();
+        let m = v["manifest"].as_str().unwrap();
+        import(&s.f.ctx(), "sb1", archive, m, DEFAULT_EXEC_SECS, false).unwrap();
+        std::env::set_var(
+            "OSH_FAKE_TAR_COMPARE_OUT",
+            "./top.txt: Uid differs\n./top.txt: Mode differs",
+        );
+        let e = import(&s.f.ctx(), "sb1", archive, m, DEFAULT_EXEC_SECS, false).unwrap_err();
+        assert!(e.contains("manifest differs"), "{e}");
+    }
+
+    #[test]
+    fn the_compare_not_the_unpack_exit_decides_the_import() {
+        let s = sandbox("tr-unpack");
+        let (v, home2) = exported(&s);
+        let archive = v["archive"].as_str().unwrap();
+        let m = v["manifest"].as_str().unwrap();
+        // A repeat over a read-only folder: tar exits 2, yet every member matches.
+        std::env::set_var("OSH_FAKE_TAR_UNPACK", "2");
+        let r = import(&s.f.ctx(), "sb1", archive, m, DEFAULT_EXEC_SECS, false).unwrap();
+        assert_eq!(r["matched"], true);
+        std::env::set_var("OSH_FAKE_TAR_COMPARE", "1");
+        let e = import(&s.f.ctx(), "sb1", archive, m, DEFAULT_EXEC_SECS, false).unwrap_err();
+        assert!(e.contains("unpacking failed (tar exit 2)"), "{e}");
+        assert!(Path::new(archive).exists(), "the archive is kept");
+        assert!(stages(&home2).is_empty(), "{:?}", stages(&home2));
+    }
+
+    /// osh's stages in `dir`.
+    fn stages(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".osh-transfer"))
+            .collect()
+    }
+
+    #[test]
+    fn a_run_osh_lost_that_still_works_in_the_sandbox_holds_it() {
+        let s = sandbox("tr-remote-lock");
+        let (v, home2) = exported(&s);
+        let archive = v["archive"].as_str().unwrap();
+        let m = v["manifest"].as_str().unwrap();
+        let lk = s.root.join("sandbox-lock");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        // This test's own process stands in for the live run.
+        fs::create_dir_all(&lk).unwrap();
+        fs::write(
+            lk.join("owner"),
+            format!("{} {}\n", std::process::id(), now + 600),
+        )
+        .unwrap();
+        let e = export(&s.f.ctx(), "sb1", DEFAULT_EXEC_SECS).unwrap_err();
+        assert!(e.contains("still running in the sandbox"), "{e}");
+        assert_eq!(archives(&s).len(), 1, "only the first export's archive");
+        let e = import(&s.f.ctx(), "sb1", archive, m, DEFAULT_EXEC_SECS, false).unwrap_err();
+        assert!(e.contains("still running in the sandbox"), "{e}");
+        assert!(!home2.join("notes").exists(), "nothing was unpacked");
+        assert!(stages(&home2).is_empty(), "{:?}", stages(&home2));
+        // Past its deadline, the holder is taken over, and the lock goes at the end.
+        fs::write(
+            lk.join("owner"),
+            format!("{} {}\n", std::process::id(), now - 1),
+        )
+        .unwrap();
+        import(&s.f.ctx(), "sb1", archive, m, DEFAULT_EXEC_SECS, false).unwrap();
+        assert!(!lk.exists());
+    }
+
+    #[test]
+    fn the_reply_says_whether_the_workspace_travelled_with_the_home() {
+        let s = sandbox("tr-wsflag");
+        let v = export(&s.f.ctx(), "sb1", DEFAULT_EXEC_SECS).unwrap();
+        assert_eq!(v["workspace_in_home"], false, "{v}");
+        let inner = s.home.join("work");
+        fs::create_dir_all(&inner).unwrap();
+        point_at(&s.home, &inner);
+        let v = export(&s.f.ctx(), "sb1", DEFAULT_EXEC_SECS).unwrap();
+        assert_eq!(v["workspace_in_home"], true, "{v}");
+    }
+
+    #[test]
+    fn a_home_behind_a_symlink_gets_its_stage_at_the_real_path() {
+        let s = sandbox("tr-homelink");
+        let (v, home2) = exported(&s);
+        let link = s.root.join("home-link");
+        std::os::unix::fs::symlink(&home2, &link).unwrap();
+        point_at(&link, &link);
+        let archive = v["archive"].as_str().unwrap();
+        let m = v["manifest"].as_str().unwrap();
+        import(&s.f.ctx(), "sb1", archive, m, DEFAULT_EXEC_SECS, false).unwrap();
+        let calls = s.f.calls();
+        let up = calls
+            .lines()
+            .find(|l| l.contains("sandbox upload"))
+            .unwrap();
+        let real = home2.canonicalize().unwrap();
+        assert!(
+            up.ends_with(&format!("{}/ --no-git-ignore", real.display())),
+            "{up}"
+        );
+    }
+
+    #[test]
+    fn keep_syncs_and_moves_the_archive_into_place_private() {
+        let s = sandbox("tr-keep");
+        let t = transfers_dir(&s.f.dir).unwrap();
+        let from = s.root.join("got.tar");
+        fs::write(&from, "archive").unwrap();
+        let to = t.join("sb1-1.tar");
+        keep(&from, &to, &t).unwrap();
+        assert!(!from.exists());
+        assert_eq!(fs::read_to_string(&to).unwrap(), "archive");
+        assert_eq!(mode(&to), 0o600);
+        assert!(
+            keep(&from, &t.join("x.tar"), &t).is_err(),
+            "a missing file is an error"
+        );
+    }
+
+    #[test]
+    fn every_reason_the_scripts_give_has_its_own_words() {
+        assert!(export_failure("busy").contains("still running in the sandbox"));
+        assert!(export_failure("device").contains("device file"));
+        assert!(import_failure("busy").contains("still running in the sandbox"));
+        assert!(import_failure("inside").contains("staging path"));
+        assert!(import_failure("stage").contains("could not be removed"));
+        assert!(import_failure("differs").contains("disk full"));
     }
 }

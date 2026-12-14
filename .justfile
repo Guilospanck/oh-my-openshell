@@ -96,6 +96,10 @@ test-linux-kvm *args:
 test-sandbox runtime="podman":
 	@"{{justfile_directory()}}/tests/linux/real.sh" {{runtime}}
 
+# The in-sandbox scripts of sandbox_export / sandbox_import against real GNU tar in a throwaway debian container (removed on every path; OSH_RUNTIME=podman for Podman)
+test-transfer-tar:
+	@"{{justfile_directory()}}/tests/transfer/run.sh"
+
 # macOS only, changes nothing on the Mac: the macOS build against recording brew/launchctl/colima/podman stand-ins in a sandboxed throwaway HOME, plutil -lint on the agents
 test-macos:
 	@"{{justfile_directory()}}/tests/macos/run.sh"
