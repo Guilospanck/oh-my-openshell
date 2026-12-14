@@ -707,7 +707,13 @@ pub fn image_build(
     // A Dockerfile with exactly this text and no image is what a crashed or timed-out build
     // left behind: building it again is a resume. Another text, or a built image, is refused.
     let resumed = file.exists() && std::fs::read_to_string(&file).is_ok_and(|t| t == text);
-    if (file.exists() && !resumed) || cli::image_built(&tag) {
+    if file.exists() && !resumed {
+        return Err(format!(
+            "an image named {tag} already exists ({} holds another Dockerfile); choose another name (osh never overwrites one)",
+            file.display()
+        ));
+    }
+    if cli::image_built(&tag) {
         return Err(format!(
             "an image named {tag} already exists; choose another name (osh never overwrites one)"
         ));
@@ -725,7 +731,7 @@ pub fn image_build(
         return Ok(v);
     }
     std::fs::create_dir_all(ctx.dir.join("images")).map_err(|e| e.to_string())?;
-    std::fs::write(&file, &text).map_err(|e| format!("writing {}: {e}", file.display()))?;
+    write_whole(&file, &text).map_err(|e| format!("writing {}: {e}", file.display()))?;
     let outcome = build_image(ctx, &file, &tag, &text).and_then(|_| verify_image(&tag, verify));
     if let Err(e) = outcome {
         let _ = std::fs::remove_file(&file);
@@ -745,6 +751,20 @@ pub fn image_build(
         v["note"] = json!(n);
     }
     Ok(v)
+}
+
+/// Write `text` to `file` through a hidden temp file beside it and a rename, so a crash leaves
+/// either no file or the whole one: a cut-short Dockerfile would never match a resume's text
+/// and the name would be stuck. The caller holds the name's build lock, so the temp name is
+/// its own.
+fn write_whole(file: &Path, text: &str) -> std::io::Result<()> {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = file.with_file_name(format!(".{name}.tmp-{}", std::process::id()));
+    let r = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, file));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
 }
 
 /// Held while one build of an image name runs.
@@ -857,7 +877,9 @@ fn build_image(ctx: &Ctx, file: &Path, tag: &str, text: &str) -> Result<(), Stri
             })?;
         }
     }
-    let empty = std::env::temp_dir().join(format!("osh-build-ctx-{}", std::process::id()));
+    // Named after the image too: two names may build at once in one process.
+    let short = tag.split(':').next().unwrap_or(tag);
+    let empty = std::env::temp_dir().join(format!("osh-build-ctx-{short}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&empty);
     std::fs::create_dir_all(&empty).map_err(|e| e.to_string())?;
     let mut args = cli::build_args(&ctx.dir, file, tag);
@@ -2502,7 +2524,11 @@ pub(crate) mod tests {
         assert!(builds[0].contains("-t claude-code:latest"), "{built}");
         assert!(builds[1].contains("-t claude-code-gcc:latest"), "{built}");
         assert!(!builds[1].trim_end().ends_with("images"), "{}", builds[1]);
-        assert!(builds[1].contains("osh-build-ctx-"), "{}", builds[1]);
+        assert!(
+            builds[1].contains("osh-build-ctx-claude-code-gcc-"),
+            "the context folder is the name's own: {}",
+            builds[1]
+        );
         // The new image is offered to the next call, and never overwritten.
         assert!(sandbox_options(&f.ctx())
             .unwrap()
@@ -2520,9 +2546,20 @@ pub(crate) mod tests {
         let file = f.dir.join("images/Dockerfile-claude-code-gcc");
         // A crash left the Dockerfile behind and nothing built: the same text builds.
         std::fs::write(&file, ENV_IMAGE).unwrap();
+        let ino = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&file).unwrap());
         let v = image_build(&f.ctx(), "claude-code-gcc", ENV_IMAGE, &ok(), false).unwrap();
         assert_eq!(v["built"], true);
         assert_eq!(v["resumed"], true, "{v}");
+        // Written whole beside it and renamed over it, never truncated in place, so a crash
+        // mid-write cannot leave a cut-short Dockerfile; no temp file stays.
+        let now = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&file).unwrap());
+        assert_ne!(ino, now, "replaced by a rename");
+        let names: Vec<String> = std::fs::read_dir(f.dir.join("images"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().all(|n| !n.starts_with('.')), "{names:?}");
         assert!(f.runtime_calls().contains("-t claude-code-gcc:latest"));
         // The text without its last newline is the same text (osh adds it).
         std::fs::write(&file, ENV_IMAGE).unwrap();
@@ -2535,10 +2572,16 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(v["resumed"], true, "{v}");
-        // A different text is refused and the file is left alone.
+        // A different text is refused, nothing is built, and the file is left alone.
         std::fs::write(&file, "FROM claude-code:latest\n").unwrap();
+        let builds = f.runtime_calls().matches("build -f").count();
         let e = image_build(&f.ctx(), "claude-code-gcc", ENV_IMAGE, &ok(), false).unwrap_err();
         assert!(e.contains("already exists"), "{e}");
+        assert!(
+            e.contains("Dockerfile-claude-code-gcc"),
+            "names the file: {e}"
+        );
+        assert_eq!(f.runtime_calls().matches("build -f").count(), builds);
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
             "FROM claude-code:latest\n"
