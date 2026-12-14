@@ -19,4 +19,5 @@ pub mod secrets;
 pub mod settings;
 pub mod testmode;
 pub mod text;
+pub mod transfer;
 pub mod watch;

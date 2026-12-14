@@ -834,6 +834,7 @@ dependencies = [
  "psl",
  "saphyr",
  "serde_json",
+ "sha2",
  "toml",
  "toml_edit",
 ]

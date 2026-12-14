@@ -36,7 +36,7 @@ pub struct Ctx {
 
 /// Aim every following `openshell` call at the context's gateway. A name starting with `-`
 /// would be read by `openshell` as an option after `-g`, so it is refused.
-fn target(ctx: &Ctx) -> Result<(), String> {
+pub(crate) fn target(ctx: &Ctx) -> Result<(), String> {
     let gw = ctx.gateway.as_deref().unwrap_or("");
     if gw.starts_with('-') {
         return Err(format!(
@@ -1392,6 +1392,9 @@ pub(crate) mod tests {
         "OSH_FAKE_EXEC_STDERR",
         "OSH_FAKE_ENV_KEYS",
         "OSH_FAKE_EXEC_RUN",
+        "OSH_FAKE_SANDBOX_HOME",
+        "OSH_FAKE_SANDBOX_WS",
+        "OSH_FAKE_DOWNLOAD_EXTRA",
     ];
 
     /// The stand-in `openshell` (and a failing `curl`, so a repo grant never reaches the

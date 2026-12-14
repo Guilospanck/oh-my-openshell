@@ -23,6 +23,13 @@
 #   OSH_FAKE_EXEC_RUN     when 1, `sandbox exec` runs the command after `--` for real on this
 #                         machine and gives its output and exit code (the canned values above
 #                         are then ignored)
+#   OSH_FAKE_SANDBOX_HOME with OSH_FAKE_EXEC_RUN: the sandbox is this folder on this machine.
+#                         `sandbox exec` runs with HOME set to it, in OSH_FAKE_SANDBOX_WS (default
+#                         the home); `sandbox download NAME REMOTE DIR` copies REMOTE into DIR and
+#                         `sandbox upload NAME LOCAL DIR` copies LOCAL into DIR (paths are this
+#                         machine's)
+#   OSH_FAKE_DOWNLOAD_EXTRA with OSH_FAKE_SANDBOX_HOME: text appended to a downloaded file, like a
+#                         copy damaged on the way
 #   OSH_FAKE_ENV_KEYS     space-separated variable names; for each, a line `env NAME set` or
 #                         `env NAME unset` is logged after the argv. Values are never logged, so
 #                         a test can prove a secret came through the environment, not argv.
@@ -87,11 +94,26 @@ case "${1:-} ${2:-}" in
         shift 2
         while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
         shift
+        if [ -n "${OSH_FAKE_SANDBOX_HOME:-}" ]; then
+            export HOME="$OSH_FAKE_SANDBOX_HOME"
+            cd "${OSH_FAKE_SANDBOX_WS:-$HOME}"
+        fi
         exec "$@"
     fi
     if [ -n "${OSH_FAKE_EXEC_STDOUT:-}" ]; then printf '%s' "$OSH_FAKE_EXEC_STDOUT"; fi
     if [ -n "${OSH_FAKE_EXEC_STDERR:-}" ]; then printf '%s' "$OSH_FAKE_EXEC_STDERR" >&2; fi
     exit "${OSH_FAKE_EXEC_EXIT:-0}"
+    ;;
+"sandbox download")
+    if [ -n "${OSH_FAKE_SANDBOX_HOME:-}" ]; then
+        cp "$4" "$5/"
+        if [ -n "${OSH_FAKE_DOWNLOAD_EXTRA:-}" ]; then
+            printf '%s' "$OSH_FAKE_DOWNLOAD_EXTRA" >>"$5/$(basename "$4")"
+        fi
+    fi
+    ;;
+"sandbox upload")
+    if [ -n "${OSH_FAKE_SANDBOX_HOME:-}" ]; then cp "$4" "$5"; fi
     ;;
 esac
 exit 0

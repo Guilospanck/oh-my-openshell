@@ -1666,18 +1666,25 @@ pub fn transfer_state(from: &str, to: &str) -> Result<String, String> {
         return Err("Pick a different sandbox as the target".into());
     }
     let (from_home, to_home) = (sandbox_home(from), sandbox_home(to));
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = std::env::temp_dir().join(format!("osh-transfer-{}-{stamp}", std::process::id()));
+    let tmp = transfer_tmp().map_err(|e| format!("Error: {e}"))?;
     let result = copy_home(from, to, &to_home, &tmp);
     let _ = std::fs::remove_dir_all(&tmp);
     result.map(|n| format!("Transferred {n} entries from {from} ({from_home}) to {to} ({to_home})"))
 }
 
+/// A new folder on this machine that only this user can open: the archive it holds is a whole
+/// home, Claude's and git's credentials included.
+fn transfer_tmp() -> Result<PathBuf, String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = std::env::temp_dir().join(format!("osh-transfer-{}-{stamp}", std::process::id()));
+    crate::transfer::private_dir(&tmp)?;
+    Ok(tmp)
+}
+
 fn copy_home(from: &str, to: &str, to_home: &str, tmp: &Path) -> Result<usize, String> {
-    std::fs::create_dir_all(tmp).map_err(|e| format!("Error: {}: {e}", tmp.display()))?;
     let out = run_in(from, &pack_script())
         .map_err(|e| format!("Error: archiving the home of {from} failed: {e}"))?;
     let mut lines = out.lines().map(str::trim).filter(|l| !l.is_empty());
@@ -2902,6 +2909,19 @@ mod tests {
         assert!(un.contains("-xf \"/home/node/.osh-transfer.tar\""), "{un}");
         assert!(un.contains("rm -f") && un.contains("exit $rc"));
         assert!(transfer_state("a", "a").unwrap_err().contains("different"));
+    }
+
+    #[test]
+    fn a_transfer_stages_through_a_fresh_folder_only_this_user_opens() {
+        use std::os::unix::fs::PermissionsExt;
+        let a = transfer_tmp().unwrap();
+        let b = transfer_tmp().unwrap();
+        assert_ne!(a, b);
+        for d in [&a, &b] {
+            let mode = std::fs::metadata(d).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{}", d.display());
+            std::fs::remove_dir_all(d).unwrap();
+        }
     }
 
     #[test]

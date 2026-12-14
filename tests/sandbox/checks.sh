@@ -284,6 +284,47 @@ jobs_checks() {
   [[ ! -e "$data/mcp-secrets/$var" ]] && pass "the stored token is gone after secret remove" || fail "the stored token is gone after secret remove"
 }
 
+# sandbox_export / sandbox_import (osh_core::transfer) in a real sandbox: the in-sandbox scripts
+# need GNU tar (--hard-dereference, --compare), coreutils and findutils from the image, and the
+# archive travels through the real `sandbox download` and `sandbox upload`. Runs in the sandbox
+# $1 that headless_checks made, after jobs_checks (whose helpers jf and why it uses).
+transfer_checks() {
+  local hn="$1" out m a id
+  echo "== MCP transfer: strict export, import back, manifest, transfers folder"
+  tcall() {
+    printf '%s\n%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize"}' \
+      "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}" \
+      | timeout 900 osh mcp --gateway "$main" 2>>"$HOME/jobs-mcp.err" \
+      | python3 -c 'import json,sys; l=[json.loads(x) for x in sys.stdin.read().splitlines() if x.strip()]; print(l[1]["result"]["content"][0]["text"])'
+  }
+  tex() { timeout 120 openshell -g "$main" sandbox exec -n "$hn" --no-tty -- sh -c "$1" 2>&1; }
+  tex 'mkdir -p "$HOME/osh-tc/deep/er" && printf "kept %s" osh >"$HOME/osh-tc/deep/er/f 1" && chmod 640 "$HOME/osh-tc/deep/er/f 1"' >/dev/null
+  out="$(tcall sandbox_export "{\"name\":\"$hn\",\"exec_secs\":600}")"
+  m="$(jf manifest <<<"$out")"; a="$(jf archive <<<"$out")"
+  [[ ${#m} == 64 && -f "$a" ]] && pass "sandbox_export packs the home into an archive here" || fail "sandbox_export packs the home into an archive here" "$(why "$out")"
+  [[ "$(stat -c %a "$data/transfers")" == 700 && "$(stat -c %a "$a" 2>/dev/null)" == 600 ]] \
+    && pass "the transfers folder is 0700 and the archive 0600" || fail "the transfers folder is 0700 and the archive 0600" "$(ls -la "$data/transfers" 2>&1)"
+  [[ "$out" != *"f 1"* && "$out" != *osh-tc* ]] && pass "the export's answer names no file" || fail "the export's answer names no file" "$out"
+  out="$(tex 'ls -A "$(pwd -P)" | grep -c osh-transfer')"
+  [[ "$out" == 0 ]] && pass "the staged archive is removed from the sandbox" || fail "the staged archive is removed from the sandbox" "$out"
+  tex 'rm -rf "$HOME/osh-tc"' >/dev/null
+  out="$(tcall sandbox_import "{\"name\":\"$hn\",\"archive\":\"$a\",\"manifest\":\"0000000000000000000000000000000000000000000000000000000000000000\"}")"
+  [[ "$out" == *"manifest differs"* && -f "$a" ]] && pass "a wrong manifest fails the import and keeps the archive" || fail "a wrong manifest fails the import and keeps the archive" "$(why "$out")"
+  out="$(tcall sandbox_import "{\"name\":\"$hn\",\"archive\":\"$a\",\"manifest\":\"$m\",\"remove_archive\":true}")"
+  [[ "$(jf matched <<<"$out")" == True && ! -e "$a" ]] && pass "sandbox_import matches the manifest and removes the archive" || fail "sandbox_import matches the manifest and removes the archive" "$(why "$out")"
+  out="$(tex 'cat "$HOME/osh-tc/deep/er/f 1"; stat -c " %a" "$HOME/osh-tc/deep/er/f 1"; ls -A "$HOME" | grep -c osh-transfer')"
+  [[ "$out" == *"kept osh 640"* && "$out" == *$'\n'0 ]] && pass "a deep file comes back with its content and mode, and no stage is left" || fail "a deep file comes back with its content and mode, and no stage is left" "$out"
+  # Strict: a file that grows while the home is packed fails the export, and no archive is kept.
+  out="$(mcpcall sandbox_exec "{\"name\":\"$hn\",\"argv\":[\"sh\",\"-c\",\"head -c 200000000 /dev/zero > \$HOME/osh-grow; while :; do printf x >> \$HOME/osh-grow; done\"],\"wait_secs\":0}")"
+  id="$(jf job <<<"$out")"
+  sleep 3
+  out="$(tcall sandbox_export "{\"name\":\"$hn\"}")"
+  mcpcall job_cancel "{\"job\":\"$id\"}" >/dev/null
+  tex 'rm -f "$HOME/osh-grow"; rm -rf "$HOME/osh-tc"' >/dev/null
+  [[ "$out" == *"export of $hn failed"* && -z "$(ls "$data/transfers" 2>/dev/null)" ]] \
+    && pass "a file changing during the export fails it and leaves no archive" || fail "a file changing during the export fails it and leaves no archive" "$(why "$out")"
+}
+
 # The pull request rules of a read/write repo grant (ghrepo::push_profile, `osh repo-profile`).
 # The profile osh generates must lint, import, create with a credential and attach; then, from
 # inside the sandbox $name, `gh api` must reach GitHub for the pull request writes (the answer is
@@ -393,6 +434,7 @@ sys.exit(0 if ok else 1)' "$hn" <<<"$out" \
     && pass "osh mcp answers initialize and a sandbox_list call" || fail "osh mcp answers initialize and a sandbox_list call" "$out"
 
   jobs_checks "$hn"
+  transfer_checks "$hn"
 
   # A share needs --allow-share: refused without it, and nothing is created.
   mkdir -p "$hshare"

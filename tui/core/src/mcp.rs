@@ -6,6 +6,7 @@
 use crate::gateways;
 use crate::jobs;
 use crate::ops::{self, Ctx};
+use crate::transfer;
 use serde_json::{json, Map, Value};
 
 const DEFAULT_PROTOCOL: &str = "2025-06-18";
@@ -238,8 +239,49 @@ fn base_tools() -> Value {
                 "required": ["name"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "sandbox_export",
+            "description": "Copy the whole home folder of a sandbox into an archive on this computer, to move it into a new sandbox of the same name with sandbox_import (for example to change its image). Stop everything that runs in the sandbox first. Strict: a file that changes or cannot be read while it is packed, a file the archive lacks, or a copy that does not match fails the call and leaves no archive. Blocking: it returns when done (each step in the sandbox may take exec_secs). Answers {name, archive, manifest, files, bytes}: pass archive and manifest to sandbox_import; files counts the home's files, bytes is the archive's size. One export or import of a sandbox at a time: another is refused with `a transfer of NAME is running`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "The sandbox."},
+                    "exec_secs": {"type": "integer", "minimum": 1, "maximum": 86400, "description": "Limit of each step in the sandbox (pack, download), in seconds; default 600."}
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "sandbox_import",
+            "description": "Unpack an archive from sandbox_export over the home folder of a sandbox and prove it: the archive must have the manifest given, and after unpacking every file it holds must be in the home with the same content. Otherwise the call fails with `manifest differs` and the archive is kept, so it can be imported again. Files of the home the archive does not hold stay as they are. Blocking, like sandbox_export, with the same lock. With remove_archive true the archive is removed after a match (never otherwise). Answers {name, manifest, matched: true, files, archive_removed}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "The sandbox."},
+                    "archive": {"type": "string", "description": "The archive path sandbox_export gave (a file in osh's transfers folder)."},
+                    "manifest": {"type": "string", "description": "The manifest sandbox_export gave."},
+                    "exec_secs": {"type": "integer", "minimum": 1, "maximum": 86400, "description": "Limit of each step in the sandbox (upload, unpack), in seconds; default 600."},
+                    "remove_archive": {"type": "boolean", "description": "Remove the archive after a match (default false)."}
+                },
+                "required": ["name", "archive", "manifest"],
+                "additionalProperties": false
+            }
         }
     ])
+}
+
+/// `exec_secs` of a transfer tool: the default when left out, else 1 to the most allowed.
+fn exec_secs(a: &Map<String, Value>) -> Result<u64, Fault> {
+    match opt_u64(a, "exec_secs")? {
+        None => Ok(transfer::DEFAULT_EXEC_SECS),
+        Some(s) if (1..=transfer::MAX_EXEC_SECS).contains(&s) => Ok(s),
+        Some(_) => Err(invalid(format!(
+            "argument `exec_secs` must be 1 to {}",
+            transfer::MAX_EXEC_SECS
+        ))),
+    }
 }
 
 type Fault = (i64, String);
@@ -469,6 +511,26 @@ fn call(p: &Value, ctx: &Ctx) -> Result<Value, Fault> {
                 ops::repo_revoke(ctx, &n, &field("url")?)
             }
         }
+        "sandbox_export" => {
+            let a = args_of(p, &["name", "exec_secs"])?;
+            let n = req_str(&a, "name")?;
+            transfer::export(ctx, &n, exec_secs(&a)?)
+        }
+        "sandbox_import" => {
+            let a = args_of(
+                p,
+                &["name", "archive", "manifest", "exec_secs", "remove_archive"],
+            )?;
+            let (n, archive) = (req_str(&a, "name")?, req_str(&a, "archive")?);
+            let manifest = req_str(&a, "manifest")?;
+            let secs = exec_secs(&a)?;
+            let remove = match a.get("remove_archive") {
+                None => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err(invalid("argument `remove_archive` must be a boolean")),
+            };
+            transfer::import(ctx, &n, &archive, &manifest, secs, remove)
+        }
         other => return Err(invalid(format!("unknown tool `{other}`"))),
     };
     let is_error = result.is_err();
@@ -593,7 +655,9 @@ mod tests {
                 "sandbox_options",
                 "image_guide",
                 "image_build",
-                "image_delete"
+                "image_delete",
+                "sandbox_export",
+                "sandbox_import"
             ]
         );
         for x in t {
@@ -701,6 +765,84 @@ mod tests {
         );
         assert!(m["message"].as_str().unwrap().contains("dry_run"));
         assert_eq!(e("sandbox_apply", json!({"spec":[]}))["code"], -32602);
+    }
+
+    #[test]
+    fn transfer_tools_check_their_arguments_before_anything_runs() {
+        let f = Fake::new("mcp-transfer-args");
+        let c = f.ctx();
+        let m = "0".repeat(64);
+        let e = |name: &str, args: Value| ask(&call_line(name, args), &c)["error"].clone();
+        for (tool, args) in [
+            ("sandbox_export", json!({})),
+            ("sandbox_export", json!({"name": 3})),
+            ("sandbox_export", json!({"name": "w1", "extra": 1})),
+            ("sandbox_export", json!({"name": "w1", "exec_secs": "600"})),
+            ("sandbox_export", json!({"name": "w1", "exec_secs": -1})),
+            ("sandbox_export", json!({"name": "w1", "exec_secs": 0})),
+            ("sandbox_export", json!({"name": "w1", "exec_secs": 86401})),
+            ("sandbox_import", json!({"name": "w1", "manifest": m})),
+            ("sandbox_import", json!({"name": "w1", "archive": "/x.tar"})),
+            (
+                "sandbox_import",
+                json!({"name": "w1", "archive": 1, "manifest": m}),
+            ),
+            (
+                "sandbox_import",
+                json!({"name": "w1", "archive": "/x.tar", "manifest": m, "remove_archive": "yes"}),
+            ),
+            (
+                "sandbox_import",
+                json!({"name": "w1", "archive": "/x.tar", "manifest": m, "exec_secs": 1.5}),
+            ),
+            (
+                "sandbox_import",
+                json!({"name": "w1", "archive": "/x.tar", "manifest": m, "files": 3}),
+            ),
+        ] {
+            assert_eq!(e(tool, args.clone())["code"], -32602, "{tool} {args}");
+        }
+        // An archive outside osh's transfers folder is the tool's own error, and runs nothing.
+        let r = ask(
+            &call_line(
+                "sandbox_import",
+                json!({"name": "w1", "archive": "/etc/hosts", "manifest": m, "remove_archive": true}),
+            ),
+            &c,
+        );
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        assert!(text_json(&r)["error"]
+            .as_str()
+            .unwrap()
+            .contains("transfers"));
+        assert_eq!(f.calls(), "");
+        assert!(std::path::Path::new("/etc/hosts").exists());
+    }
+
+    #[test]
+    fn transfer_tools_have_closed_schemas_with_exec_secs() {
+        let r = ask(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, &ctx());
+        let t = r["result"]["tools"].as_array().unwrap();
+        let tool = |n: &str| t.iter().find(|x| x["name"] == n).unwrap().clone();
+        let ex = tool("sandbox_export");
+        assert_eq!(ex["inputSchema"]["required"], json!(["name"]));
+        assert_eq!(
+            ex["inputSchema"]["properties"]["exec_secs"]["maximum"],
+            86400
+        );
+        let im = tool("sandbox_import");
+        assert_eq!(
+            im["inputSchema"]["required"],
+            json!(["name", "archive", "manifest"])
+        );
+        assert_eq!(
+            im["inputSchema"]["properties"]["remove_archive"]["type"],
+            "boolean"
+        );
+        assert!(im["description"]
+            .as_str()
+            .unwrap()
+            .contains("manifest differs"));
     }
 
     fn text_json(r: &Value) -> Value {
