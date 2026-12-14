@@ -692,16 +692,26 @@ pub fn image_build(
     }
     let file = ctx.dir.join("images").join(format!("Dockerfile-{name}"));
     let tag = cli::dockerfile_tag(&file);
-    if file.exists() || cli::image_built(&tag) {
-        return Err(format!(
-            "an image named {tag} already exists; choose another name (osh never overwrites one)"
-        ));
-    }
     let text = if dockerfile.ends_with('\n') {
         dockerfile.to_string()
     } else {
         format!("{dockerfile}\n")
     };
+    // One build of a name at a time (a preview builds nothing). Held to the end of the call and
+    // released with the process, so a crash leaves none behind.
+    let _held = if dry_run {
+        None
+    } else {
+        Some(image_lock(&ctx.dir, name)?)
+    };
+    // A Dockerfile with exactly this text and no image is what a crashed or timed-out build
+    // left behind: building it again is a resume. Another text, or a built image, is refused.
+    let resumed = file.exists() && std::fs::read_to_string(&file).is_ok_and(|t| t == text);
+    if (file.exists() && !resumed) || cli::image_built(&tag) {
+        return Err(format!(
+            "an image named {tag} already exists; choose another name (osh never overwrites one)"
+        ));
+    }
     let note = match (note, lint_dockerfile(&text)?) {
         (Some(a), Some(b)) => Some(format!("{a} | {b}")),
         (a, b) => a.or(b),
@@ -728,10 +738,43 @@ pub fn image_build(
     }
     let mut v = json!({"image": tag, "built": true, "verified": verify,
                        "next": "name it as spec.image when you create the sandbox, then check inside it that it does what was asked"});
+    if resumed {
+        v["resumed"] = json!(true);
+    }
     if let Some(n) = note {
         v["note"] = json!(n);
     }
     Ok(v)
+}
+
+/// Held while one build of an image name runs.
+pub(crate) struct ImageLock {
+    _file: std::fs::File,
+}
+
+/// Take the build lock of `name` (`<data>/image-locks/NAME.lock`), or refuse at once when
+/// another call holds it, in this process or another one (a second `osh mcp`). The lock goes
+/// with the process.
+pub(crate) fn image_lock(data: &Path, name: &str) -> Result<ImageLock, String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = data.join("image-locks");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    let path = dir.join(format!("{name}.lock"));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(ImageLock { _file: file }),
+        Err(std::fs::TryLockError::WouldBlock) => Err(format!("a build of {name} is running")),
+        Err(std::fs::TryLockError::Error(e)) => Err(format!("{}: {e}", path.display())),
+    }
 }
 
 /// Delete an image osh lists (one with a `Dockerfile-*` in the data folder, as in the Images tab):
@@ -2465,8 +2508,78 @@ pub(crate) mod tests {
             .unwrap()
             .to_string()
             .contains("claude-code-gcc:latest"));
+        let other = ENV_IMAGE.replace("gcc", "make");
+        let e = image_build(&f.ctx(), "claude-code-gcc", &other, &ok(), false).unwrap_err();
+        assert!(e.contains("already exists"), "{e}");
+    }
+
+    #[test]
+    fn a_build_of_the_same_text_resumes_and_a_different_text_or_a_built_image_is_refused() {
+        let f = Fake::new("image-build-resume");
+        with_image_and_profiles(&f);
+        let file = f.dir.join("images/Dockerfile-claude-code-gcc");
+        // A crash left the Dockerfile behind and nothing built: the same text builds.
+        std::fs::write(&file, ENV_IMAGE).unwrap();
+        let v = image_build(&f.ctx(), "claude-code-gcc", ENV_IMAGE, &ok(), false).unwrap();
+        assert_eq!(v["built"], true);
+        assert_eq!(v["resumed"], true, "{v}");
+        assert!(f.runtime_calls().contains("-t claude-code-gcc:latest"));
+        // The text without its last newline is the same text (osh adds it).
+        std::fs::write(&file, ENV_IMAGE).unwrap();
+        let v = image_build(
+            &f.ctx(),
+            "claude-code-gcc",
+            ENV_IMAGE.trim_end(),
+            &ok(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(v["resumed"], true, "{v}");
+        // A different text is refused and the file is left alone.
+        std::fs::write(&file, "FROM claude-code:latest\n").unwrap();
         let e = image_build(&f.ctx(), "claude-code-gcc", ENV_IMAGE, &ok(), false).unwrap_err();
         assert!(e.contains("already exists"), "{e}");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "FROM claude-code:latest\n"
+        );
+        // A built image is refused whatever the text (the fake runtime calls `*built*` built).
+        let built = f.dir.join("images/Dockerfile-x-built");
+        std::fs::write(&built, ENV_IMAGE).unwrap();
+        let e = image_build(&f.ctx(), "x-built", ENV_IMAGE, &ok(), false).unwrap_err();
+        assert!(e.contains("already exists"), "{e}");
+        // A fresh name is not a resume.
+        let v = image_build(&f.ctx(), "fresh", ENV_IMAGE, &ok(), false).unwrap();
+        assert!(v.get("resumed").is_none(), "{v}");
+    }
+
+    #[test]
+    fn one_build_of_a_name_runs_at_a_time() {
+        let f = Fake::new("image-build-lock");
+        with_image_and_profiles(&f);
+        let held = image_lock(&f.ctx().dir, "claude-code-gcc").unwrap();
+        let e = image_build(&f.ctx(), "claude-code-gcc", ENV_IMAGE, &ok(), false).unwrap_err();
+        assert_eq!(e, "a build of claude-code-gcc is running");
+        assert!(!f.dir.join("images/Dockerfile-claude-code-gcc").exists());
+        assert!(!f.runtime_calls().contains("build -f"), "nothing was built");
+        // Another name, and a preview of the same name, are not held up.
+        assert!(image_lock(&f.ctx().dir, "other").is_ok());
+        assert!(image_build(&f.ctx(), "claude-code-gcc", ENV_IMAGE, &[], true).is_ok());
+        // Released with the lock: the same call now builds.
+        drop(held);
+        assert!(image_build(&f.ctx(), "claude-code-gcc", ENV_IMAGE, &ok(), false).is_ok());
+    }
+
+    #[test]
+    fn a_failed_build_releases_the_lock_for_a_retry() {
+        let f = Fake::new("image-build-lock-fail");
+        with_image_and_profiles(&f);
+        let first = image_build(&f.ctx(), "failing", ENV_IMAGE, &["FAILME".into()], false);
+        assert!(first.is_err());
+        assert!(!f.dir.join("images/Dockerfile-failing").exists());
+        // Not "is running": the lock went with the failed call.
+        let r = image_build(&f.ctx(), "failing", ENV_IMAGE, &ok(), false);
+        assert!(r.is_ok(), "{r:?}");
     }
 
     #[test]

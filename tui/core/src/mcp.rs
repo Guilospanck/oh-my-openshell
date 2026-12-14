@@ -214,7 +214,7 @@ fn base_tools() -> Value {
         },
         {
             "name": "image_build",
-            "description": "Build a new sandbox image from a Dockerfile you wrote (follow image_guide). Always call it first with dry_run true and paste the COMPLETE Dockerfile and the verify list to the user in a code block (a summary is not enough; tool output is collapsed in their view); build (minutes, downloads a lot) only after they agree. The build context is empty (nothing can be copied in), osh's own base images are built first if missing, an existing image is never overwritten. Then name the image as spec.image.",
+            "description": "Build a new sandbox image from a Dockerfile you wrote (follow image_guide). Always call it first with dry_run true and paste the COMPLETE Dockerfile and the verify list to the user in a code block (a summary is not enough; tool output is collapsed in their view); build (minutes, downloads a lot) only after they agree. The build context is empty (nothing can be copied in), osh's own base images are built first if missing, an existing image is never overwritten (the same name with exactly the same Dockerfile text and no built image resumes a build that was cut short; a second build of a name while one runs is refused). Then name the image as spec.image.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
