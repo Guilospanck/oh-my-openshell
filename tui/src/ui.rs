@@ -1259,8 +1259,8 @@ pub fn footer_help(tab: Tab) -> &'static str {
     match tab {
         Tab::Sandboxes => "Enter shell (● running)  l logs  i settings  p blocked  n new  d delete  s stop  S start  a/x attach/detach provider  K skills  T transfer state  t renew repo token",
         Tab::Providers => "n create  u update credentials  d delete",
-        Tab::Profiles => "u / Enter import or update from providers/  e file  n new",
-        Tab::Images => "b / Enter build  e Dockerfile  n new",
+        Tab::Profiles => "u / Enter import or update from providers/  e file  n new  d delete",
+        Tab::Images => "b / Enter build  e Dockerfile  n new  d delete",
         Tab::Gateways => "Enter select  s make default  a add  R start/restart  l log  e config  V VM size  d wipe (delete all data)  x remove",
         Tab::Mcp => "Enter on/off  t copy address",
     }

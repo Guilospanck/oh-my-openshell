@@ -410,6 +410,8 @@ pub enum SelKind {
     DataFiles(Vec<String>),
     /// What to do with one data file (relative path).
     DataFile(String),
+    /// What `d` deletes when there is more than one choice: (label, confirm text, action).
+    Delete(Vec<(String, String, ConfKind)>),
 }
 
 /// Where to go once the editor closes: back to the picker that opened it, with the fresh file.
@@ -522,8 +524,11 @@ pub enum ConfKind {
     RestoreFile(String),
     /// Delete a data file.
     DeleteFile(String),
-    /// Delete a profile from the current gateway.
-    DeleteProfile(String),
+    /// Delete a profile from the current gateway, and its file (relative path) when one is named.
+    DeleteProfile(String, Option<String>),
+    /// Delete an image osh lists from the container runtime (`osh_core::ops::image_delete`),
+    /// and its Dockerfile when the flag is set.
+    DeleteImage(String, bool),
     /// Run `osh ARGS` with the terminal handed over: the subcommand's own code and step list,
     /// after this confirmation (`--confirmed` in ARGS skips its per-step questions).
     OshJob(Vec<String>),
@@ -3507,6 +3512,11 @@ impl App {
                 }
             },
             SelKind::DataFile(rel) => self.on_file_action(rel, &first),
+            SelKind::Delete(choices) => {
+                if let Some((_, text, kind)) = choices.into_iter().find(|c| c.0 == first) {
+                    self.modal = Some(Modal::Confirm { text, kind });
+                }
+            }
             SelKind::Alerts(files) => {
                 let n = self.visible_alerts().len();
                 let back = |app: &mut App| {
@@ -4364,7 +4374,7 @@ impl App {
                         "Delete the profile {id} from gateway {}? Providers made from it stop working until it is imported again. The file stays.",
                         cli::gateway()
                     ),
-                    kind: ConfKind::DeleteProfile(id),
+                    kind: ConfKind::DeleteProfile(id, None),
                 });
             }
             _ => self.data_files(),
@@ -5269,10 +5279,44 @@ impl App {
                 mem.to_string(),
                 "--confirmed".into(),
             ]),
-            ConfKind::DeleteProfile(id) => {
+            ConfKind::DeleteProfile(id, file) => {
                 self.status = format!("Deleting profile {id}...");
+                let path = file.as_ref().map(|rel| (self.dir.clone(), rel.clone()));
                 self.bg_msg(move || {
-                    cli::os(&["profile", "delete", &id]).map(|_| format!("Deleted profile {id}"))
+                    cli::os(&["profile", "delete", &id])?;
+                    match path {
+                        None => Ok(format!("Deleted profile {id}")),
+                        Some((dir, rel)) => crate::assets::remove(&dir, &rel)
+                            .map(|()| format!("Deleted profile {id} and {rel}"))
+                            .map_err(|e| {
+                                format!("Deleted profile {id}, but could not delete {rel}: {e}")
+                            }),
+                    }
+                });
+            }
+            ConfKind::DeleteImage(tag, dockerfile) => {
+                self.status = format!("Deleting {tag}...");
+                let ctx = osh_core::ops::Ctx {
+                    dir: self.dir.clone(),
+                    gateway: None,
+                    allow_share: false,
+                    refuse_risky_share: false,
+                    repo_vars: None,
+                    share_roots: None,
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    job_max_secs: 0,
+                };
+                self.bg_msg(move || {
+                    let v = osh_core::ops::image_delete(&ctx, &tag, dockerfile)?;
+                    let mut msg = match (v["deleted"].as_bool(), dockerfile) {
+                        (Some(true), true) => format!("Deleted {tag} and its Dockerfile"),
+                        (Some(true), false) => format!("Deleted {tag}"),
+                        _ => format!("Deleted the Dockerfile of {tag}"),
+                    };
+                    if let Some(n) = v["note"].as_str() {
+                        msg.push_str(&format!(" ({n})"));
+                    }
+                    Ok(msg)
                 });
             }
             ConfKind::DropAccess { sandbox, name } => {
@@ -5671,6 +5715,9 @@ impl App {
                 if code == KeyCode::Char('n') {
                     return self.new_file(false);
                 }
+                if code == KeyCode::Char('d') {
+                    return self.delete_image();
+                }
                 if code == KeyCode::Char('e') {
                     if let Some(img) = self
                         .current_idx(Tab::Images)
@@ -6017,6 +6064,9 @@ impl App {
         if code == KeyCode::Char('n') {
             return self.new_file(true);
         }
+        if code == KeyCode::Char('d') {
+            return self.delete_profile();
+        }
         if !matches!(code, KeyCode::Char('u' | 'e') | KeyCode::Enter) {
             return;
         }
@@ -6248,6 +6298,109 @@ impl App {
     }
 
     /// The data-dir path of a profile's file, relative: the one that exists, else `ID.yaml`.
+    /// `d` on the Profiles tab: delete the profile from the gateway, its file, or both.
+    fn delete_profile(&mut self) {
+        let rows = self.profile_rows();
+        let Some(row) = self.current_idx(Tab::Profiles).and_then(|i| rows.get(i)) else {
+            return;
+        };
+        let (id, rel) = (row.id.clone(), self.profile_rel(&row.id));
+        let on_gw = row.gateway_version.is_some();
+        let file = row.in_repo && !crate::assets::required(&rel);
+        let back = if crate::assets::shipped_text(&rel).is_some() {
+            " The shipped default stays available under Data files (Restore)."
+        } else {
+            " The file cannot be brought back."
+        };
+        let gw = cli::gateway();
+        let stop = "Providers made from it stop working until it is imported again.";
+        let mut choices = Vec::new();
+        if on_gw {
+            choices.push((
+                format!("Delete {id} from gateway {gw} (keep {rel})"),
+                format!("Delete the profile {id} from gateway {gw}? {stop} The file stays."),
+                ConfKind::DeleteProfile(id.clone(), None),
+            ));
+        }
+        if file {
+            choices.push((
+                format!("Delete the file {rel}"),
+                format!("Delete {rel}?{back}"),
+                ConfKind::DeleteFile(rel.clone()),
+            ));
+        }
+        if on_gw && file {
+            choices.push((
+                format!("Delete both: {id} from gateway {gw} and {rel}"),
+                format!(
+                    "Delete the profile {id} from gateway {gw} and the file {rel}? {stop}{back}"
+                ),
+                ConfKind::DeleteProfile(id.clone(), Some(rel.clone())),
+            ));
+        }
+        self.delete_choices(&format!("Delete profile {id}"), choices);
+    }
+
+    /// `d` on the Images tab: delete the built image, its Dockerfile, or both. A Dockerfile that
+    /// ships with osh is not offered: osh would write it back.
+    fn delete_image(&mut self) {
+        let Some(img) = self
+            .current_idx(Tab::Images)
+            .and_then(|i| self.snap.images.get(i))
+            .cloned()
+        else {
+            return;
+        };
+        let name = img
+            .file
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let shipped = crate::assets::shipped_text(&format!("images/{name}")).is_some();
+        let tag = img.tag;
+        let inuse = " The container runtime refuses it while a sandbox runs from it.";
+        let mut choices = Vec::new();
+        if img.built {
+            choices.push((
+                format!("Delete the image {tag} (keep {name})"),
+                format!("Delete the image {tag}? Press b to build it again.{inuse}"),
+                ConfKind::DeleteImage(tag.clone(), false),
+            ));
+        }
+        if !shipped {
+            let (label, text) = if img.built {
+                (
+                    format!("Delete both: the image {tag} and {name}"),
+                    format!("Delete the image {tag} and images/{name}? The Dockerfile cannot be brought back.{inuse}"),
+                )
+            } else {
+                (
+                    format!("Delete the Dockerfile {name}"),
+                    format!("Delete images/{name}? It cannot be brought back."),
+                )
+            };
+            choices.push((label, text, ConfKind::DeleteImage(tag.clone(), true)));
+        }
+        if choices.is_empty() {
+            self.modal = Some(Modal::Info(format!(
+                "{tag} is not built and its Dockerfile ships with osh, so there is nothing to delete."
+            )));
+            return;
+        }
+        self.delete_choices(&format!("Delete {tag}"), choices);
+    }
+
+    /// One choice goes straight to its confirmation; more open a picker first.
+    fn delete_choices(&mut self, title: &str, mut choices: Vec<(String, String, ConfKind)>) {
+        if choices.len() == 1 {
+            let (_, text, kind) = choices.remove(0);
+            self.modal = Some(Modal::Confirm { text, kind });
+            return;
+        }
+        let items = choices.iter().map(|c| c.0.clone()).collect();
+        self.select(title, items, false, SelKind::Delete(choices));
+    }
+
     fn profile_rel(&self, id: &str) -> String {
         let p = cli::profile_path(&self.dir, id);
         format!(
@@ -8937,9 +9090,120 @@ mod tests {
         assert!(matches!(
             a.modal,
             Some(Modal::Confirm {
-                kind: ConfKind::DeleteProfile(_),
+                kind: ConfKind::DeleteProfile(_, None),
                 ..
             })
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn d_on_a_profile_offers_the_gateway_the_file_or_both() {
+        let dir = data_dir("pdel");
+        std::fs::write(dir.join("providers/zz-mine.yaml"), "id: zz-mine\n").unwrap();
+        let mut a = app();
+        a.dir = dir.clone();
+        a.tab = Tab::Profiles;
+        a.snap.profiles = vec![
+            cli::Profile {
+                id: "zz-mine".into(),
+                version: 1,
+            },
+            cli::Profile {
+                id: "zz-only".into(),
+                version: 1,
+            },
+        ];
+        let at = |a: &App, id: &str| a.profile_rows().iter().position(|r| r.id == id).unwrap();
+        a.cursor[2] = at(&a, "zz-mine");
+        press(&mut a, KeyCode::Char('d'));
+        let menu = items(&a);
+        assert_eq!(menu.len(), 3, "{menu:?}");
+        let both = menu
+            .iter()
+            .find(|m| m.starts_with("Delete both"))
+            .unwrap()
+            .clone();
+        let Some(Modal::Select { kind, .. }) = a.modal.take() else {
+            panic!("a list is open")
+        };
+        a.on_select(kind, vec![both]);
+        assert!(matches!(
+            &a.modal,
+            Some(Modal::Confirm { kind: ConfKind::DeleteProfile(id, Some(rel)), text })
+                if id == "zz-mine" && rel == "providers/zz-mine.yaml" && text.contains("cannot be brought back")
+        ));
+        // Only on the gateway: one choice, so straight to its question.
+        a.modal = None;
+        a.cursor[2] = at(&a, "zz-only");
+        press(&mut a, KeyCode::Char('d'));
+        assert!(matches!(
+            &a.modal,
+            Some(Modal::Confirm { kind: ConfKind::DeleteProfile(id, None), .. }) if id == "zz-only"
+        ));
+        // Only a file (not imported): deleting it is the one choice.
+        a.modal = None;
+        a.snap.profiles.clear();
+        a.cursor[2] = at(&a, "zz-mine");
+        press(&mut a, KeyCode::Char('d'));
+        assert!(matches!(
+            &a.modal,
+            Some(Modal::Confirm { kind: ConfKind::DeleteFile(rel), .. }) if rel == "providers/zz-mine.yaml"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn d_on_an_image_never_offers_a_shipped_dockerfile() {
+        let dir = data_dir("idel");
+        let mut a = app();
+        a.dir = dir.clone();
+        a.tab = Tab::Images;
+        let img = |file: &str, tag: &str, built: bool| cli::Image {
+            tag: tag.into(),
+            file: dir.join("images").join(file),
+            built,
+            freshness: cli::Freshness::UpToDate,
+        };
+        a.snap.images = vec![
+            img("Dockerfile-claude_code", "claude-code:latest", true),
+            img("Dockerfile-pi", "pi:latest", false),
+            img("Dockerfile-zz", "zz:latest", true),
+            img("Dockerfile-zy", "zy:latest", false),
+        ];
+        let at = |a: &App, tag: &str| a.snap.images.iter().position(|i| i.tag == tag).unwrap();
+        a.cursor[3] = at(&a, "claude-code:latest");
+        press(&mut a, KeyCode::Char('d'));
+        assert!(matches!(
+            &a.modal,
+            Some(Modal::Confirm { kind: ConfKind::DeleteImage(t, false), .. }) if t == "claude-code:latest"
+        ));
+        a.modal = None;
+        a.cursor[3] = at(&a, "pi:latest");
+        press(&mut a, KeyCode::Char('d'));
+        assert!(matches!(&a.modal, Some(Modal::Info(t)) if t.contains("nothing to delete")));
+        a.modal = None;
+        a.cursor[3] = at(&a, "zz:latest");
+        press(&mut a, KeyCode::Char('d'));
+        assert_eq!(items(&a).len(), 2);
+        let Some(Modal::Select { kind, .. }) = a.modal.take() else {
+            panic!("a list is open")
+        };
+        a.on_select(
+            kind,
+            vec!["Delete both: the image zz:latest and Dockerfile-zz".into()],
+        );
+        assert!(matches!(
+            &a.modal,
+            Some(Modal::Confirm { kind: ConfKind::DeleteImage(t, true), .. }) if t == "zz:latest"
+        ));
+        a.modal = None;
+        a.cursor[3] = at(&a, "zy:latest");
+        press(&mut a, KeyCode::Char('d'));
+        assert!(matches!(
+            &a.modal,
+            Some(Modal::Confirm { kind: ConfKind::DeleteImage(t, true), text })
+                if t == "zy:latest" && text.contains("images/Dockerfile-zy")
         ));
         let _ = std::fs::remove_dir_all(&dir);
     }

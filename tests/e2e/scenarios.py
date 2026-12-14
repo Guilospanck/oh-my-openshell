@@ -402,6 +402,69 @@ def image_file():
         if os.path.exists(path):
             os.remove(path)
 
+@scenario("profile-delete")
+def profile_delete():
+    """d on a profile that is on the gateway and has a file offers the gateway, the file or
+    both; both removes the profile from the gateway and the file."""
+    path = os.path.join(data_dir(), "providers", "e2e-del.yaml")
+    with open(os.path.join(data_dir(), "providers", "npm.yaml")) as f:
+        text = f.read().replace("id: npm", "id: e2e-del", 1)
+    try:
+        with open(path, "w") as f:
+            f.write(text)
+        rc, out = osc(f"provider profile import --file {path}")
+        assert rc == 0, out
+        with dashboard() as o:
+            o.press("3"); o.wait("e2e-del", 15)
+            move_to(o, "e2e-del")
+            o.press("d"); o.wait("Delete profile e2e-del", 10)
+            assert "keep providers/e2e-del.yaml" in o.text() and "Delete the file" in o.text(), o.text()
+            o.press("esc"); o.wait_gone("Delete profile e2e-del", 5)
+            o.press("d"); o.wait("Delete profile e2e-del", 10)
+            choose(o, "Delete both"); o.wait("Delete the profile e2e-del from gateway", 10)
+            assert "providers/e2e-del.yaml" in o.text(), o.text()   # the both question names the file
+            o.press("y"); o.wait("Deleted profile e2e-del and providers/e2e-del.yaml", 30)
+        assert not os.path.exists(path)
+        rc, out = osc("provider profile describe e2e-del")
+        assert rc != 0, out
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
+        osc("provider profile delete e2e-del")
+
+@scenario("image-delete")
+def image_delete():
+    """d on a built image of the user's offers the image, or the image and its Dockerfile; on a
+    shipped image only the image (n keeps it)."""
+    path = os.path.join(data_dir(), "images", "Dockerfile-e2edel")
+    try:
+        with open(path, "w") as f:
+            f.write("FROM scratch\nLABEL e2e=delete\n")
+        with dashboard() as o:
+            o.press("4"); o.wait("e2edel:latest", 15)
+            move_to(o, "e2edel:latest")
+            o.press("b")
+            finish_job(o, 300)
+            o.press("4"); o.wait("e2edel:latest", 30)
+            move_to(o, "e2edel:latest")
+            o.wait("up to date", 30)
+            o.press("d"); o.wait("Delete e2edel:latest", 10)
+            choose(o, "Delete the image e2edel:latest"); o.wait("Delete the image e2edel:latest?", 10)
+            o.press("y"); o.wait("Deleted e2edel:latest", 60)
+            o.press("r"); o.wait("not built", 30)
+            assert "not built" in row(o, "e2edel:latest"), row(o, "e2edel:latest")
+            o.press("d"); o.wait("Delete images/Dockerfile-e2edel?", 10)   # one choice: straight to the question
+            o.press("y"); o.wait("Deleted the Dockerfile of e2edel:latest", 30)
+            assert not os.path.exists(path)
+            o.press("r"); o.wait("2/2 \u256e", 30)              # the status line still names e2edel
+            o.press("up"); o.press("up")                  # the cursor sat on the deleted last row
+            move_to(o, "claude-code:latest")
+            o.press("d"); o.wait(("Delete the image claude-code:latest?", "nothing to delete"), 10)
+            o.press("n" if "claude-code:latest?" in o.text() else "esc")
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
+
 @scenario("data-files")
 def data_files():
     """The palette's Data files: an edited policy shows as edited, compares against the shipped

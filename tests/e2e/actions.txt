@@ -35,10 +35,12 @@ Profiles | u | profile-import
 Profiles | Enter | profile-import
 Profiles | e | profile-file
 Profiles | n | profile-file
+Profiles | d | profile-delete
 Images | b | image-build
 Images | Enter | image-build
 Images | e | image-file
 Images | n | image-file
+Images | d | image-delete
 Gateways | Enter | gateway-select
 Gateways | s | gateway-default
 Gateways | a | gateway-add

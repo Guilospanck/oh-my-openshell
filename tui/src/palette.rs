@@ -186,6 +186,12 @@ pub const ACTIONS: &[Action] = &[
         KeyCode::Char('n'),
         "New provider profile (opens in your editor)",
     ),
+    a(
+        T(Tab::Profiles),
+        "d",
+        KeyCode::Char('d'),
+        "Delete the profile from the gateway, its file, or both",
+    ),
     a(T(Tab::Images), "b", KeyCode::Char('b'), "Build the image"),
     a(
         T(Tab::Images),
@@ -198,6 +204,12 @@ pub const ACTIONS: &[Action] = &[
         "n",
         KeyCode::Char('n'),
         "New Dockerfile (opens in your editor)",
+    ),
+    a(
+        T(Tab::Images),
+        "d",
+        KeyCode::Char('d'),
+        "Delete the built image, its Dockerfile, or both",
     ),
     a(
         T(Tab::Gateways),
