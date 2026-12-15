@@ -455,7 +455,7 @@ fn gateway_command(args: &[String]) -> i32 {
         "uninstall" => {
             let steps = gateway::uninstall_steps(&f, &p);
             println!(
-                "This will remove OpenShell, its services, osh's own data and the osh program, with these folders (sandboxes are lost):"
+                "This will stop osh's MCP server and the gateways, then remove OpenShell, its services, osh's own data and the osh program, with these folders (sandboxes are lost):"
             );
             println!(
                 "  {}\n  {}\n  {}\n  {}",

@@ -407,7 +407,16 @@ const REMOVE_BINARY_SCRIPT: &str = r#"real=$(readlink "$1" 2>/dev/null || echo "
 
 /// Removes OpenShell's files and services, then osh's own data and binary.
 pub fn uninstall_steps(f: &Facts, p: &Paths) -> Vec<Step> {
-    let mut steps = Vec::new();
+    // First osh's own MCP server: its service, then one started by hand (`osh mcp serve`),
+    // found by the pid in its state file while that process is alive and answers.
+    let mut steps = crate::mcpsvc::remove_steps(f, p);
+    if let Some(st) = osh_core::mcpserver::state::read(&p.data) {
+        steps.push(step(
+            "uninstall-mcp-serve",
+            "Stop the MCP server started outside the service",
+            script(r#"kill "$1" 2>/dev/null || true"#, &[&st.pid.to_string()]),
+        ));
+    }
     match f.os {
         Os::MacOs => {
             steps.push(step(
@@ -1359,6 +1368,23 @@ mod tests {
         let mac = texts(&uninstall_steps(&facts(Os::MacOs), &paths()));
         assert!(mac.contains("dev.guilospanck.openshell-"), "{mac}");
         assert!(mac.contains("/h/.local/share/osh/gateways.json"), "{mac}");
+    }
+
+    /// Found on a Linux laptop: after an uninstall the MCP server kept running from the
+    /// deleted install, so a new osh read it as off and `osh mcp start` could not start it.
+    #[test]
+    fn uninstall_stops_and_removes_the_mcp_server_first() {
+        let linux = uninstall_steps(&facts(Os::Linux), &paths());
+        assert_eq!(linux[0].id, "mcp-stop");
+        let t = texts(&linux);
+        assert!(
+            t.contains("systemctl --user disable --now \"$1\"") && t.contains("osh-mcp.service"),
+            "{t}"
+        );
+        assert!(t.contains("/h/.config/systemd/user/osh-mcp.service"), "{t}");
+        let mac = uninstall_steps(&facts(Os::MacOs), &paths());
+        assert_eq!(mac[0].id, "mcp-stop");
+        assert!(texts(&mac).contains("launchctl bootout"));
     }
 
     #[test]

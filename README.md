@@ -25,7 +25,7 @@ osh runtime-start           # start an installed, stopped container runtime (off
 osh install clipboard|gitleaks             # an optional tool (palette: Install ...)
 osh upgrade    # reinstall OpenShell, refresh the gateway config, restart the main gateway and its extras
 osh gateway-docker          # same as: osh gateway add docker
-osh uninstall  # remove OpenShell, its services and folders, osh's own data and the osh program (asks first; sandboxes are lost)
+osh uninstall  # stop osh's MCP server and the gateways, then remove OpenShell, its services and folders, osh's own data and the osh program (asks first; sandboxes are lost)
 osh gateway-reset NAME      # wipe a gateway's sandboxes and database (typed confirmation)
 osh sync-agents --dry-run   # preview what a sandbox would get from your agent setup
 ```
