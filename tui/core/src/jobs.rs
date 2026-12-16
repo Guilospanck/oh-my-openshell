@@ -248,15 +248,21 @@ if [ -e "$d/cancelled" ]; then echo cancelled; exit 0; fi
 if [ -s "$d/exit" ]; then echo "exited $(cat "$d/exit")"; exit 0; fi
 pid=; st=
 if [ -s "$d/pid" ]; then read -r pid st < "$d/pid"; fi
+# Gone (or a zombie, or another process with its pid): the wrapper may have written its exit
+# and ended between the exit check above and now, so look again before calling it lost.
+gone() {
+  if [ -s "$d/exit" ]; then echo "exited $(cat "$d/exit")"; else echo lost; fi
+  exit 0
+}
 if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
   if [ -r "/proc/$pid/stat" ]; then
     rest=$(sed 's/^[^)]*) //' "/proc/$pid/stat")
     cur=$(echo "$rest" | cut -d' ' -f20)
-    if [ "${rest%% *}" = Z ] || { [ -n "$st" ] && [ "$cur" != "$st" ]; }; then echo lost; exit 0; fi
+    if [ "${rest%% *}" = Z ] || { [ -n "$st" ] && [ "$cur" != "$st" ]; }; then gone; fi
   fi
   echo running
 else
-  echo lost
+  gone
 fi
 "#;
 
@@ -854,6 +860,26 @@ mod tests {
         assert_eq!(parse_status("exited x"), Status::Garbled);
         assert_eq!(parse_status("garbage"), Status::Garbled);
         assert_eq!(parse_status(""), Status::Garbled);
+    }
+
+    /// Found by the v0.9.1 release gate: the wrapper wrote its exit and ended between STATUS's
+    /// exit check and its `kill -0`, and the finished job was remembered as lost. Here `kill`
+    /// writes the exit file and fails, as that wrapper did.
+    #[test]
+    fn status_reads_an_exit_written_just_before_the_process_ended() {
+        let d = std::env::temp_dir().join(format!("osh-status-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("pid"), "999999 1\n").unwrap();
+        let script = format!("kill() {{ printf 0 > \"$1/exit\"; return 1; }}\n{STATUS}")
+            .replace("kill -0 \"$pid\"", "kill \"$d\"");
+        let out = std::process::Command::new("sh")
+            .args(["-c", &script, "sh"])
+            .arg(&d)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "exited 0");
     }
 
     #[test]
