@@ -15,22 +15,25 @@ while [[ $# -gt 0 ]]; do
 done
 # Hosts without dpkg or rpm (Arch) install from the release tarballs instead: serve real tarballs
 # of a stub binary and checksum files that match them, so the installer's checks run for real.
+# Only the names OpenShell v0.1.12 publishes (tests/openshell-assets.txt) exist; others are a 404.
+# The URL must name the pinned release, never `latest`.
 name="${url##*/}"
 case "$name" in
   openshell-*.tar.gz | openshell-*checksums-sha256.txt)
+    case "$url" in */releases/download/v0.1.12/*) ;; *) echo "curl: (22) not the pinned release: $url" >&2; exit 22 ;; esac
+    grep -qxF "$name" "$(dirname "$0")/../../openshell-assets.txt" || { echo "curl: (22) 404: $name" >&2; exit 22; }
     [[ "$out" == /* ]] || out="$PWD/$out"
     fix="$(mktemp -d)"
     (
       cd "$fix" || exit 1
-      arch="$(uname -m)"
-      cli="openshell-$arch-unknown-linux-musl.tar.gz"
-      gw="openshell-gateway-$arch-unknown-linux-gnu.tar.gz"
-      vm="openshell-driver-vm-$arch-unknown-linux-gnu.tar.gz"
-      for pair in "$cli:openshell" "$gw:openshell-gateway" "$vm:openshell-driver-vm"; do
-        cp "$src" "${pair#*:}"; tar czf "${pair%%:*}" "${pair#*:}"; rm "${pair#*:}"
-      done
-      sha256sum "$cli" "$vm" > openshell-checksums-sha256.txt
-      sha256sum "$gw" > openshell-gateway-checksums-sha256.txt
+      sums="openshell-checksums-sha256.txt"; gwsums="openshell-gateway-checksums-sha256.txt"
+      : > "$sums"; : > "$gwsums"
+      while read -r f; do
+        case "$f" in *checksums*) continue ;; esac
+        bin="${f%-*-unknown-linux-*}"
+        cp "$src" "$bin"; tar czf "$f" "$bin"; rm "$bin"
+        case "$f" in openshell-gateway-*) sha256sum "$f" >> "$gwsums" ;; *) sha256sum "$f" >> "$sums" ;; esac
+      done < "$(dirname "$0")/../../openshell-assets.txt"
       cp "$name" "$out"
     ) || exit 1
     rm -rf "$fix"
@@ -38,5 +41,9 @@ case "$name" in
     mkdir -p "$HOME/.installed" "$XDG_CONFIG_HOME/openshell/gateways/openshell/mtls"
     cp "$src" "$HOME/.installed/openshell"
     exit 0 ;;
+esac
+case "$url" in
+  */install.sh) [[ "$url" == https://raw.githubusercontent.com/ai-openshell/openshell/v0.1.12/install.sh ]] \
+    || { echo "curl: (22) not the pinned installer: $url" >&2; exit 22; } ;;
 esac
 if [[ -n "$out" ]]; then echo "$script" > "$out"; else echo "$script"; fi

@@ -4137,7 +4137,7 @@ impl App {
             C::ResumeSetup => self.wizard_request = Some(crate::wizard::Mode::First),
             C::Upgrade => {
                 self.modal = Some(Modal::Confirm {
-                    text: "Upgrade OpenShell?\n\nosh installs the latest OpenShell, refreshes the gateway configs and restarts the gateways; sandboxes lose their connections for a moment. Each step is shown and asked for before it runs.".into(),
+                    text: "Upgrade OpenShell?\n\nosh installs the OpenShell release it pins, refreshes the gateway configs and restarts the gateways; sandboxes lose their connections for a moment. Each step is shown and asked for before it runs.".into(),
                     kind: ConfKind::OshJob(vec!["upgrade".into()]),
                 })
             }

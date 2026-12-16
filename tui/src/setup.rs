@@ -5,21 +5,54 @@ use crate::platform::{gather, Facts, Host, Kvm, Os, PkgMgr, PodmanMachine, RealH
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 
-/// Downloads OpenShell's installer to a file and runs it, so a failed or cut-off download fails
-/// the step (a `curl | sh` pipe reports the status of `sh`, which runs an empty script and
-/// succeeds), then checks that `openshell` can be found.
+/// The OpenShell release osh installs and upgrades to, on purpose: OpenShell v0.1.13 publishes no
+/// .deb or .rpm and none of the `openshell-driver-{vm,podman,docker}` tarballs its gateway still
+/// needs, so its installer fails on Debian and Fedora and the Arch and macOS paths find no
+/// drivers. Move the pin once a newer release ships them again (`just check-openshell-pin` says).
+/// These are macros so `concat!` can build the scripts below; `scripts/` read the tag from here.
+macro_rules! openshell_tag {
+    () => {
+        "v0.1.12"
+    };
+}
+macro_rules! openshell_repo {
+    () => {
+        "ai-openshell/openshell"
+    };
+}
+pub const OPENSHELL_TAG: &str = openshell_tag!();
+pub const OPENSHELL_REPO: &str = openshell_repo!();
+
+/// Downloads OpenShell's installer (of the pinned release) to a file and runs it for that release,
+/// so a failed or cut-off download fails the step (a `curl | sh` pipe reports the status of `sh`,
+/// which runs an empty script and succeeds), then checks that `openshell` can be found. The
+/// installer's `OPENSHELL_VERSION` also picks the Homebrew formula (macOS) and the package.
 pub const OPENSHELL_INSTALL: &str = concat!(
     "set -e\n",
     "t=\"$(mktemp)\"\n",
     "trap 'rm -f \"$t\"' EXIT\n",
-    "curl -fLsS https://raw.githubusercontent.com/NVIDIA/OpenShell/main/install.sh -o \"$t\"\n",
-    "sh \"$t\"\n",
+    "curl -fLsS https://raw.githubusercontent.com/",
+    openshell_repo!(),
+    "/",
+    openshell_tag!(),
+    "/install.sh -o \"$t\"\n",
+    "OPENSHELL_VERSION=",
+    openshell_tag!(),
+    " sh \"$t\"\n",
     "command -v openshell >/dev/null || { echo \"openshell is not on PATH after the installer ran\" >&2; exit 1; }"
 );
 
 /// OpenShell for a Linux host without dpkg or rpm: OpenShell's installer cannot run there, so
-/// this takes the checksummed release tarballs instead (see the script's own comments).
-pub const OPENSHELL_TARBALL_INSTALL: &str = include_str!("openshell-tarball-install.sh");
+/// this takes the checksummed release tarballs of the pinned release instead (see the script's
+/// own comments).
+pub const OPENSHELL_TARBALL_INSTALL: &str = concat!(
+    "OPENSHELL_REPO=",
+    openshell_repo!(),
+    "\nOPENSHELL_TAG=",
+    openshell_tag!(),
+    "\n",
+    include_str!("openshell-tarball-install.sh")
+);
 
 /// The script that installs OpenShell on this host.
 fn openshell_install_script(f: &Facts) -> &'static str {
@@ -3557,15 +3590,23 @@ mod tests {
             );
         };
         let cli = format!("openshell-{arch}-unknown-linux-musl.tar.gz");
-        let vm = format!("openshell-driver-vm-{arch}-unknown-linux-gnu.tar.gz");
         let gw = format!("openshell-gateway-{arch}-unknown-linux-gnu.tar.gz");
-        sh(&format!(
-            "printf '#!/bin/sh\\n' > openshell; cp openshell openshell-gateway; cp openshell openshell-driver-vm; \\
-             tar czf {cli} openshell; tar czf {gw} openshell-gateway; tar czf {vm} openshell-driver-vm; \\
-             rm openshell openshell-gateway openshell-driver-vm; \\
-             sha256sum {cli} {vm} > openshell-checksums-sha256.txt; \\
-             sha256sum {gw} > openshell-gateway-checksums-sha256.txt"
-        ));
+        let drivers: Vec<String> = ["vm", "podman", "docker"]
+            .iter()
+            .map(|d| format!("openshell-driver-{d}-{arch}-unknown-linux-gnu.tar.gz"))
+            .collect();
+        let mut script = String::from("printf '#!/bin/sh\\n' > stub; ");
+        let mut sums = vec![cli.clone()];
+        sums.extend(drivers.iter().cloned());
+        for f in sums.iter().chain([&gw]) {
+            let bin = f.split(&format!("-{arch}-")).next().unwrap();
+            script += &format!("cp stub {bin}; tar czf {f} {bin}; rm {bin}; ");
+        }
+        script += &format!(
+            "sha256sum {} > openshell-checksums-sha256.txt; sha256sum {gw} > openshell-gateway-checksums-sha256.txt",
+            sums.join(" ")
+        );
+        sh(&script);
         if corrupt {
             sh(&format!("echo tampered >> {cli}"));
         }
@@ -3573,7 +3614,8 @@ mod tests {
         std::fs::write(
             &curl,
             format!(
-                "#!/bin/sh\nwhile [ $# -gt 0 ]; do case \"$1\" in -o) o=\"$2\"; shift;; http*) u=\"$1\";; esac; shift; done\ncp \"{}/${{u##*/}}\" \"$o\"\n",
+                "#!/bin/sh\nwhile [ $# -gt 0 ]; do case \"$1\" in -o) o=\"$2\"; shift;; http*) u=\"$1\";; esac; shift; done\necho \"$u\" >> \"{}/urls\"\ncp \"{}/${{u##*/}}\" \"$o\"\n",
+                d.display(),
                 srv.display()
             ),
         )
@@ -3601,12 +3643,61 @@ mod tests {
         let home = d.join("home");
         assert!(home.join(".local/bin/openshell").is_file());
         assert!(home.join(".local/bin/openshell-gateway").is_file());
-        assert!(home.join(".local/bin/openshell-driver-vm").is_file());
+        for d in ["vm", "podman", "docker"] {
+            assert!(home
+                .join(format!(".local/bin/openshell-driver-{d}"))
+                .is_file());
+        }
         let unit =
             std::fs::read_to_string(home.join(".config/systemd/user/openshell-gateway.service"))
                 .unwrap();
         assert!(unit.contains("ExecStart=%h/.local/bin/openshell-gateway\n"));
         assert!(unit.contains("WantedBy=default.target"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_install_scripts_use_the_pinned_release_and_never_latest_or_main() {
+        for (name, script) in [
+            ("installer", OPENSHELL_INSTALL),
+            ("tarball", OPENSHELL_TARBALL_INSTALL),
+        ] {
+            assert!(!script.contains("latest"), "{name} script mentions latest");
+            assert!(!script.contains("/main/"), "{name} script mentions main");
+            assert!(!script.contains("NVIDIA/OpenShell"), "{name}: old repo");
+        }
+        assert!(OPENSHELL_INSTALL.contains(&format!(
+            "https://raw.githubusercontent.com/{OPENSHELL_REPO}/{OPENSHELL_TAG}/install.sh"
+        )));
+        assert!(OPENSHELL_INSTALL.contains(&format!("OPENSHELL_VERSION={OPENSHELL_TAG} sh ")));
+        assert!(OPENSHELL_TARBALL_INSTALL.starts_with(&format!(
+            "OPENSHELL_REPO={OPENSHELL_REPO}\nOPENSHELL_TAG={OPENSHELL_TAG}\n"
+        )));
+        assert!(OPENSHELL_TARBALL_INSTALL.contains("releases/download/$OPENSHELL_TAG"));
+        assert_eq!(OPENSHELL_TAG, "v0.1.12");
+    }
+
+    #[test]
+    fn the_tarball_install_asks_only_for_assets_the_pinned_release_publishes() {
+        // tests/openshell-assets.txt is the list of Linux tarballs and checksum files that
+        // OpenShell v0.1.12 publishes; the Linux suite's fake curl serves exactly that list.
+        let published: Vec<&str> = include_str!("../../tests/openshell-assets.txt")
+            .lines()
+            .collect();
+        let (out, d) = run_tarball_install("assets", false);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let urls = std::fs::read_to_string(d.join("urls")).unwrap();
+        assert!(urls.lines().count() == 7, "{urls}");
+        for u in urls.lines() {
+            assert!(
+                u.starts_with(&format!(
+                    "https://github.com/{OPENSHELL_REPO}/releases/download/{OPENSHELL_TAG}/"
+                )),
+                "{u}"
+            );
+            let name = u.rsplit('/').next().unwrap();
+            assert!(published.contains(&name), "{name} is not published at {OPENSHELL_TAG}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -307,7 +307,7 @@ fn upgrade_plan(
     if let Some(main) = reg.main() {
         let mut steps = vec![step(
             "openshell",
-            "Install the latest OpenShell",
+            "Install the pinned OpenShell",
             cmd("sh", &["-c", crate::setup::OPENSHELL_INSTALL]),
         )];
         let mut g = crate::gwops::main_gateway_steps_forced(f, p, h, reg, main);
@@ -330,7 +330,7 @@ fn upgrade_plan(
     f.has_openshell = false;
     let mut steps = vec![step(
         "openshell",
-        "Install the latest OpenShell",
+        "Install the pinned OpenShell",
         cmd("sh", &["-c", crate::setup::OPENSHELL_INSTALL]),
     )];
     steps.extend(plan(&f, o, h, p, true));

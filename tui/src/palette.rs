@@ -24,7 +24,7 @@ pub enum Command {
     EditPolicy,
     /// The set-up wizard from its first screen: resumes a stopped install, repairs what is missing.
     ResumeSetup,
-    /// `osh upgrade`: the latest OpenShell, fresh gateway configs, restarted gateways.
+    /// `osh upgrade`: the pinned OpenShell, fresh gateway configs, restarted gateways.
     Upgrade,
     /// `osh doctor` in a viewer.
     Doctor,

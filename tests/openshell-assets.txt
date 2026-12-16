@@ -1,0 +1,12 @@
+openshell-aarch64-unknown-linux-musl.tar.gz
+openshell-checksums-sha256.txt
+openshell-driver-docker-aarch64-unknown-linux-gnu.tar.gz
+openshell-driver-docker-x86_64-unknown-linux-gnu.tar.gz
+openshell-driver-podman-aarch64-unknown-linux-gnu.tar.gz
+openshell-driver-podman-x86_64-unknown-linux-gnu.tar.gz
+openshell-driver-vm-aarch64-unknown-linux-gnu.tar.gz
+openshell-driver-vm-x86_64-unknown-linux-gnu.tar.gz
+openshell-gateway-aarch64-unknown-linux-gnu.tar.gz
+openshell-gateway-checksums-sha256.txt
+openshell-gateway-x86_64-unknown-linux-gnu.tar.gz
+openshell-x86_64-unknown-linux-musl.tar.gz

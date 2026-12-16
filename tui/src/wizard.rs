@@ -1042,6 +1042,17 @@ pub fn needs_wizard(
     !has_openshell || pending || (cli_gateways == 0 && registry_empty)
 }
 
+/// A hint for output that names a cause osh knows how to explain.
+fn known_cause_hint(output: &str) -> Option<&'static str> {
+    let o = output.to_ascii_lowercase();
+    if o.contains("publishes no debian package") || o.contains("publishes no openshell rpm package")
+    {
+        Some("this OpenShell release has no Linux package, and osh pins an older one on purpose: update osh, or see the OpenShell note in the README")
+    } else {
+        None
+    }
+}
+
 /// A failed command's own words are the cause ("Linux installs require either dpkg or rpm"); the
 /// exit status alone ("sh exited with exit status: 1") hides them. Appends the last output lines
 /// of the step (`now` starts with the `$ command` line, which is skipped).
@@ -1056,7 +1067,10 @@ fn with_output_tail(error: &str, now: &[String]) -> String {
     if tail.is_empty() {
         error.to_string()
     } else {
-        format!("{error}: {}", tail.join(" / "))
+        let hint = known_cause_hint(&tail.join(" "))
+            .map(|h| format!(" ({h})"))
+            .unwrap_or_default();
+        format!("{error}: {}{hint}", tail.join(" / "))
     }
 }
 
@@ -2115,6 +2129,24 @@ mod tests {
             Outcome::NeedsAction(t) => assert!(t.contains("log out and back in"), "{t}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn known_installer_errors_get_a_hint() {
+        for line in [
+            "error: OpenShell v0.1.13 publishes no Debian package; set OPENSHELL_VERSION to an earlier release",
+            "error: OpenShell v0.1.13 publishes no openshell RPM package",
+        ] {
+            let now = vec!["$ sh -c x".to_string(), line.to_string()];
+            let t = with_output_tail("sh exited with exit status: 1", &now);
+            assert!(t.contains(line) && t.contains("pins an older one on purpose"), "{t}");
+        }
+        let now = vec!["$ x".to_string(), "something else".to_string()];
+        assert_eq!(
+            with_output_tail("e", &now),
+            "e: something else",
+            "no hint for an unknown cause"
+        );
     }
 
     #[test]
