@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# scripts/check-openshell-pin
+#
+# osh installs one OpenShell release on purpose (OPENSHELL_TAG in tui/src/setup.rs), because newer
+# releases stopped publishing the .deb/.rpm packages and the openshell-driver-{vm,podman,docker}
+# tarballs the gateway needs. This lists the latest release's assets and says whether the pin can
+# move. Read-only, needs network, and never fails: a release must not stop on this advice.
+set -uo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+pin() { sed -n "/macro_rules! openshell_$1/,/}/s/^ *\"\([^\"]*\)\".*/\1/p" "$here/tui/src/setup.rs" | head -n 1; }
+repo="$(pin repo)"; pinned="$(pin tag)"
+if [[ -z "$repo" || -z "$pinned" ]]; then
+  echo "openshell pin: could not read the pin from tui/src/setup.rs"; exit 0
+fi
+
+json="$(curl -fsSL --max-time 30 "https://api.github.com/repos/$repo/releases/latest")" || {
+  echo "openshell pin: could not ask GitHub for the latest $repo release (pinned: $pinned)"; exit 0
+}
+latest="$(sed -n 's/^ *"tag_name": *"\([^"]*\)".*/\1/p' <<<"$json" | head -n 1)"
+assets="$(sed -n 's/^ *"name": *"\([^"]*\)".*/\1/p' <<<"$json")"
+if [[ -z "$latest" ]]; then
+  echo "openshell pin: GitHub's answer had no tag (pinned: $pinned)"; exit 0
+fi
+if [[ "$latest" == "$pinned" ]]; then
+  echo "openshell pin: osh pins $pinned, which is the latest $repo release"; exit 0
+fi
+
+missing=()
+for want in 'openshell-driver-vm-x86_64-unknown-linux-gnu.tar.gz' \
+  'openshell-driver-podman-x86_64-unknown-linux-gnu.tar.gz' \
+  'openshell-driver-docker-x86_64-unknown-linux-gnu.tar.gz' \
+  'openshell-driver-vm-aarch64-apple-darwin.tar.gz' \
+  '_amd64.deb' '.x86_64.rpm'; do
+  grep -qF -- "$want" <<<"$assets" || missing+=("$want")
+done
+if [[ ${#missing[@]} -eq 0 ]]; then
+  echo "openshell pin: newer OpenShell $latest ships drivers and packages: consider moving the pin from $pinned (tui/src/setup.rs, tests/openshell-assets.txt, tests/linux/stubs/curl)"
+else
+  echo "openshell pin: latest $latest ships no drivers or packages (missing: ${missing[*]}): keep the pin at $pinned"
+fi
+exit 0

@@ -20,7 +20,9 @@ macro_rules! openshell_repo {
         "ai-openshell/openshell"
     };
 }
+#[cfg(test)]
 pub const OPENSHELL_TAG: &str = openshell_tag!();
+#[cfg(test)]
 pub const OPENSHELL_REPO: &str = openshell_repo!();
 
 /// Downloads OpenShell's installer (of the pinned release) to a file and runs it for that release,
@@ -3685,7 +3687,11 @@ mod tests {
             .lines()
             .collect();
         let (out, d) = run_tarball_install("assets", false);
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let urls = std::fs::read_to_string(d.join("urls")).unwrap();
         assert!(urls.lines().count() == 7, "{urls}");
         for u in urls.lines() {
@@ -3696,7 +3702,10 @@ mod tests {
                 "{u}"
             );
             let name = u.rsplit('/').next().unwrap();
-            assert!(published.contains(&name), "{name} is not published at {OPENSHELL_TAG}");
+            assert!(
+                published.contains(&name),
+                "{name} is not published at {OPENSHELL_TAG}"
+            );
         }
         let _ = std::fs::remove_dir_all(&d);
     }

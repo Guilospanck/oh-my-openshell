@@ -15,6 +15,18 @@ import fcntl, struct, termios
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
 
 seen = b""
+# What osh's wizard shows when a step failed or something is left to do (tui/src/wizard.rs).
+FAILURE = ("Finished, with something left to do", "Resume set-up", "did not finish")
+
+def screen():
+    return ANSI.sub(b"", seen).decode("utf8", "replace")
+
+def fail_now(why):
+    print(f"FAIL wizard: {why}")
+    print(screen())
+    os.kill(pid, 9)
+    sys.exit(1)
+
 def wait_for(text, timeout):
     global seen
     end = time.time() + timeout
@@ -28,16 +40,17 @@ def wait_for(text, timeout):
             if not chunk:
                 break
             seen += chunk
-            if text.encode() in ANSI.sub(b"", seen):
+            plain = ANSI.sub(b"", seen)
+            if text.encode() in plain:
                 return True
+            for marker in FAILURE:
+                if marker.encode() in plain:
+                    fail_now(f"osh shows its failure screen ({marker!r}) while waiting for {text!r}")
     return False
 
 def step(label, text, timeout=30):
     if not wait_for(text, timeout):
-        print(f"FAIL wizard: never showed {label!r} ({text!r})")
-        print(ANSI.sub(b"", seen)[-1500:].decode("utf8", "replace"))
-        os.kill(pid, 9)
-        sys.exit(1)
+        fail_now(f"never showed {label!r} ({text!r})")
     print(f"ok   wizard shows {label}")
 
 step("the machine screen", "Machine")

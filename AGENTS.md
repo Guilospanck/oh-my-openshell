@@ -14,7 +14,8 @@ Building and testing work on macOS and Linux (see Platforms). Check prerequisite
 just doctor      # cargo, just, gitleaks, Zig 0.15 required; openshell, docker, pngpaste optional
 just install-hooks   # once per clone: pre-commit secret/PII scan
 just check       # cargo fmt --check, clippy -D warnings, cargo test. Run before every commit
-just check-gateway-limits   # read-only, network: osh's copies of the gateway limits vs OpenShell's latest source
+just check-gateway-limits   # read-only, network: osh's copies of the gateway limits vs the pinned OpenShell's source
+just check-openshell-pin       # read-only, network, never fails: does the latest OpenShell ship drivers again (can the pin move)?
 just mcp-serve   # osh mcp serve in the foreground; just mcp-claude-add connects Claude Code to it
 ```
 
@@ -67,10 +68,11 @@ just mcp-serve   # osh mcp serve in the foreground; just mcp-claude-add connects
   (`gateway-podman.toml`, untested on a real host) or the vm driver (needs
   `/dev/kvm`); extras run as `osh-gateway-NAME` units. Docker Desktop is untested. `osh setup` installs a
   runtime only when neither Docker nor Podman exists. Without `dpkg` or `rpm` (Arch), OpenShell's installer
-  cannot run, so `osh setup` runs `tui/src/openshell-tarball-install.sh` instead: release tarballs
-  checked against the release's SHA-256 files, `openshell` and `openshell-gateway` into
+  cannot run, so `osh setup` runs `tui/src/openshell-tarball-install.sh` instead: tarballs of the
+  pinned release checked against its SHA-256 files, `openshell`, `openshell-gateway` and the vm, podman and docker drivers into
   `~/.local/bin`, and an `openshell-gateway.service` user unit that mirrors the packaged one. Linux needs Zig 0.15
   (PATH or Linuxbrew) to build and `wl-paste` or `xclip` for image paste.
+- OpenShell is pinned to v0.1.12 on purpose (`OPENSHELL_TAG`, `OPENSHELL_REPO` in `tui/src/setup.rs`, the one place; scripts read it from there): v0.1.13 publishes no deb/rpm and no driver tarballs. Every install and upgrade path uses the tag, never `latest` or `main`. `tests/openshell-assets.txt` lists the tarballs v0.1.12 publishes; the Linux stub `curl` serves exactly that. Moving the pin: update the tag, that list, and the stub's tag check.
 - New host-touching code goes through `Host` and returns `Step`s, so it is
   unit-tested with `FakeHost`. Gateways are named after their type
   (`openshell-vm|docker|podman`); the first one set up is the main (17670), the rest are
@@ -98,7 +100,7 @@ just mcp-serve   # osh mcp serve in the foreground; just mcp-claude-add connects
   `test-linux-real vm` on its own Colima instance with nested virtualization (M3+, own
   `COLIMA_HOME` in `~/.cache/osh-kvm`), so microVMs boot on real KVM (its sandbox checks
   report KNOWN-FAIL, not FAIL, only while the guest console shows OpenShell bug
-  NVIDIA/OpenShell#4014, `read /proc/self/status: Permission denied`); `just test-macos-vm`
+  ai-openshell/openshell#4014, `read /proc/self/status: Permission denied`); `just test-macos-vm`
   boots a Tart clone of a Cirrus Labs macOS image (`tests/macos/vm.sh`; 26 GB pulled once into
   `~/.tart`) and runs real Homebrew, OpenShell's installer, `brew services` and launchd through
   setup, KeepAlive, reset, remove, add and uninstall, with Docker from a separate host Colima

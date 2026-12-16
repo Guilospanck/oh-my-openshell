@@ -13,7 +13,7 @@ fails="${PREV_FAILS:-0}"
 pass() { echo "ok   $1"; }
 fail() { echo "FAIL $1${2:+: $2}"; fails=$((fails + 1)); }
 known=0
-known_fail() { echo "KNOWN-FAIL $1 (OpenShell bug NVIDIA/OpenShell#4014: read /proc/self/status: Permission denied in the microVM guest)"; known=$((known + 1)); }
+known_fail() { echo "KNOWN-FAIL $1 (OpenShell bug ai-openshell/openshell#4014: read /proc/self/status: Permission denied in the microVM guest)"; known=$((known + 1)); }
 check() { local name="$1"; shift; if "$@" >/dev/null 2>&1; then pass "$name"; else fail "$name"; fi; }
 show_gateway_log() { journalctl --user -u "${1:-openshell-gateway}" --no-pager 2>/dev/null | tail -25; }
 connected() { openshell -g "$1" status 2>&1 | grep -q Connected; }
@@ -120,7 +120,7 @@ if [[ "$runtime" == vm ]]; then
   # The gateway answering proves little about KVM: boot real sandboxes and run commands in them.
   # A microVM has its own kernel, so its uname differs from this machine's.
   #
-  # KNOWN OpenShell bug (https://github.com/NVIDIA/OpenShell/issues/4014, open; reproduced there on
+  # KNOWN OpenShell bug (https://github.com/ai-openshell/openshell/issues/4014, open; reproduced there on
   # bare-metal aarch64 and x86_64 hosts, without containers or nested virtualization): inside the
   # guest, openshell-sandbox drops to the sandbox user and then cannot read /proc/self/status
   # ("Permission denied"), so the VM exits 0 before the sandbox is ready. The microVM itself boots
@@ -271,6 +271,6 @@ check "the registry is gone" test ! -e "$data/gateways.json"
 
 echo
 if [[ $known -gt 0 ]]; then
-  echo "$known check(s) KNOWN-FAIL on OpenShell bug NVIDIA/OpenShell#4014 (not osh's; see the KNOWN-FAIL lines): no microVM sandbox could be tested"
+  echo "$known check(s) KNOWN-FAIL on OpenShell bug ai-openshell/openshell#4014 (not osh's; see the KNOWN-FAIL lines): no microVM sandbox could be tested"
 fi
 if [[ $fails -eq 0 ]]; then echo "all real Linux tests passed ($runtime)$([[ $known -eq 0 ]] || echo ", except $known KNOWN-FAIL")"; else echo "$fails real Linux test(s) failed ($runtime)"; exit 1; fi

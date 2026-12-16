@@ -6,7 +6,8 @@
 #
 #   1. preflight   clean tree, on main and level with origin, tag and release free, tools, tap access
 #   2. just check  fmt, clippy, tests
-#      just check-gateway-limits  osh's copies of the gateway limits still match the latest OpenShell
+#      just check-gateway-limits  osh's copies of the gateway limits still match the pinned OpenShell
+#      just check-openshell-pin   advice only: does the latest OpenShell ship drivers again?
 #      just release-gate  the container suites: distro build and setup, real Linux with podman and docker
 #                 (sandbox terminal, tmux, gateways, uninstall). Any failure stops the release; there is no flag to skip it.
 #   3. bump        tui/Cargo.toml and Cargo.lock to the version (committed only after the build works)
@@ -108,6 +109,10 @@ just --justfile "$repo/.justfile" check
 # refuse specs the gateway accepts, or let through ones it refuses.
 say "just check-gateway-limits"
 just --justfile "$repo/.justfile" check-gateway-limits
+
+# Advice only (the script always exits 0): says when a newer OpenShell ships drivers again.
+say "just check-openshell-pin"
+just --justfile "$repo/.justfile" check-openshell-pin || true
 
 say "just release-gate (container suites; slow)"
 just --justfile "$repo/.justfile" release-gate

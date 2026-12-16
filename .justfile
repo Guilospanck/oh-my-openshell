@@ -66,6 +66,10 @@ test:
 check-gateway-limits *args:
 	@"{{justfile_directory()}}/scripts/check-gateway-limits" {{args}}
 
+# Read-only, needs network, never fails: does the latest OpenShell ship the drivers again, so osh's pin could move?
+check-openshell-pin:
+	@"{{justfile_directory()}}/scripts/check-openshell-pin"
+
 # Format check, clippy, and tests: run before every commit
 check:
 	#!/usr/bin/env bash

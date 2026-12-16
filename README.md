@@ -2,9 +2,15 @@
 
 <h1 align="center">oh-my-openshell</h1>
 
-Portable [OpenShell](https://github.com/NVIDIA/OpenShell) config plus `osh`, a
+Portable [OpenShell](https://github.com/ai-openshell/openshell) config plus `osh`, a
 terminal dashboard for managing gateways, sandboxes, providers, profiles and
 images.
+
+osh installs OpenShell **v0.1.12** on purpose (`osh setup`, `osh upgrade`): v0.1.13 publishes no
+`.deb` or `.rpm` and none of the `openshell-driver-{vm,podman,docker}` tarballs its gateway still
+needs, so its installer fails on Debian and Fedora and finds no drivers on Arch and macOS. The pin
+(`OPENSHELL_TAG` in `tui/src/setup.rs`) moves once a newer release ships them again;
+`just check-openshell-pin` says when.
 
 Also consumed as a submodule by
 [dotfiles](https://github.com/Guilospanck/dotfiles) at `openshell/`. Change it
@@ -125,7 +131,7 @@ A few actions have no key and live only in the palette:
 | `Data files` | every file osh keeps in its data folder: view, edit, compare with the shipped default, restore it, delete; new profile or Dockerfile |
 | `Sandbox policy` | the same actions for `sandbox-policy.yaml`, the filesystem policy every new sandbox gets (checked as YAML with a `version` on save) |
 | `Resume or repair set-up` | the set-up wizard from its first screen: carries on a stopped install, installs what is missing |
-| `Upgrade OpenShell` | `osh upgrade`: latest OpenShell, fresh gateway configs, restarted gateways (each step asked) |
+| `Upgrade OpenShell` | `osh upgrade`: the pinned OpenShell (v0.1.12), fresh gateway configs, restarted gateways (each step asked) |
 | `Check this machine` | `osh doctor` in a viewer |
 | `Install gitleaks`, `Install the clipboard tool` | the optional tools: the secret scan of files copied into sandboxes, and image paste |
 | `Host tmux keys in sandbox shells` | switches passing the host tmux's keys to a focused shell on or off (kept across runs) |
@@ -669,12 +675,12 @@ on the Docker host and is skipped without it); they have not run on a real Linux
 host. `just test-macos` runs the macOS paths on a Mac against recording stand-ins
 for Homebrew, launchd, Colima and Podman without changing the Mac, and
 `just test-release` runs the release workflow's Linux jobs with act.
-`just check-gateway-limits [vX.Y.Z]` compares the gateway limits osh checks before a create or
+`just check-gateway-limits [vX.Y.Z]` (default: the pinned release) compares the gateway limits osh checks before a create or
 an `exec` with OpenShell's source for that release (default: the latest). On a Mac,
 with disposable VMs that are deleted afterwards: `just test-linux-kvm` runs the
 VM gateway scenario on real KVM (a separate Colima instance with nested
 virtualization, M3 or later; its sandbox checks show as KNOWN-FAIL while OpenShell
-bug [#4014](https://github.com/NVIDIA/OpenShell/issues/4014) stops every microVM
+bug [#4014](https://github.com/ai-openshell/openshell/issues/4014) stops every microVM
 sandbox at start), `just test-macos-vm` runs real Homebrew,
 `brew services` and launchd in a Tart macOS VM clone, and
 `just test-macos-runtimes` runs osh's real Colima and Podman machine steps in a
